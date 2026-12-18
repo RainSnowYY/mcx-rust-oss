@@ -6,12 +6,37 @@
 [![Release](https://img.shields.io/github/v/release/RainSnowYY/mcx-rust-oss?label=release&color=orange)](https://github.com/RainSnowYY/mcx-rust-oss/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Single Binary](https://img.shields.io/badge/binary-~3%20MB-2ea44f)](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest)
+[![Build MCX Mobile APK](https://github.com/RainSnowYY/mcx-rust-oss/actions/workflows/android-apk.yml/badge.svg)](https://github.com/RainSnowYY/mcx-rust-oss/actions/workflows/android-apk.yml)
 
 [中文文档](README.md) | [Architecture](docs/ARCHITECTURE.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md)
 
 **Mcx-Rust** (`mcx` / `mcxr`) is a minimalist CLI coding agent built in pure Rust. It compiles down to a **~3 MB standalone binary** with zero runtime dependencies (no Node.js, no Python, no external DLLs). Drop it onto a USB drive, launch it anywhere, and connect it to any OpenAI-compatible Chat Completions or Responses API gateway (DeepSeek, GLM, Qwen, Kimi, Claude, GPT, etc.).
 
 > Current version **v3.6.0** — grab `mcx-windows-x86_64.exe` from [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) and run it without building.
+
+<!-- TODO(screenshot): add a real TUI screenshot / GIF here once captured from an interactive terminal session, e.g. docs/assets/tui.png -->
+
+### Architecture at a glance
+
+```mermaid
+flowchart LR
+    CLI["mcx-cli<br/>entry · TTY/pipe routing · wizard · serve.rs"]
+    TUI["mcx-tui<br/>differential viewport · Markdown · input bus · modals"]
+    CORE["mcx-core<br/>agent loop · 14 tools · approvals · undo · subagent"]
+    GW["mcx-gw<br/>HTTP pool · SSE · chat/completions + responses"]
+    WIN["mcx-win<br/>sole platform layer: Win32 CUA · hotkeys · clipboard"]
+    AND["mcx-android-ffi + android/<br/>JNI bridge · Kotlin dual-mode app"]
+    API(("Any OpenAI-compatible gateway<br/>DeepSeek · GLM · Qwen · Claude · GPT · OpenRouter"))
+
+    CLI --> TUI --> CORE --> GW --> API
+    CLI --> WIN
+    TUI --> WIN
+    CORE --> WIN
+    AND --> CORE
+    AND --> WIN
+```
+
+> Note: the in-depth docs under `docs/` (`ARCHITECTURE.md`, `CODEBASE_MAP.md`, `MCX.md`) and the TUI strings are currently written in Chinese. The README, CHANGELOG and CONTRIBUTING files are available in English.
 
 ## Highlights
 

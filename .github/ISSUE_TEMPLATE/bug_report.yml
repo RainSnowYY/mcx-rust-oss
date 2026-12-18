@@ -1,0 +1,75 @@
+name: 🐛 Bug report
+description: Something is broken or behaves unexpectedly in Mcx-Rust.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in the fields below so it can be reproduced quickly.
+        **Do not paste API keys or other secrets** — redact them as `sk-...`.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `mcx --version`, the release tag, or the commit SHA.
+      placeholder: "v3.6.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: terminal
+    attributes:
+      label: Terminal
+      options:
+        - Windows Terminal
+        - PowerShell console (conhost)
+        - cmd.exe
+        - Git Bash / MinTTY
+        - Other
+
+  - type: input
+    id: gateway
+    attributes:
+      label: Model gateway & model
+      description: Base URL host and model name only (never the API key).
+      placeholder: "https://api.deepseek.com/v1 · deepseek-chat"
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `mcx` in ...
+        2. Send prompt ...
+        3. See ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      description: Redact keys and personal paths. A screenshot or copy of the status bar helps.
+      render: text

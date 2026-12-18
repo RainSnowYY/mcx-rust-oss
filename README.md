@@ -6,12 +6,35 @@
 [![Release](https://img.shields.io/github/v/release/RainSnowYY/mcx-rust-oss?label=release&color=orange)](https://github.com/RainSnowYY/mcx-rust-oss/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Single Binary](https://img.shields.io/badge/binary-~3%20MB-2ea44f)](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest)
+[![Build MCX Mobile APK](https://github.com/RainSnowYY/mcx-rust-oss/actions/workflows/android-apk.yml/badge.svg)](https://github.com/RainSnowYY/mcx-rust-oss/actions/workflows/android-apk.yml)
 
 [English Documentation](README_EN.md) | [架构设计](docs/ARCHITECTURE.md) | [更新日志](CHANGELOG.md) | [参与贡献](CONTRIBUTING.md)
 
 **Mcx-Rust**（`mcx` / `mcxr`）是一个用纯 Rust 编写的极简终端 AI 编程助手。整个 Release 产物压缩在 **~3 MB 单文件**内，无需 Node.js、Python 或外部运行库，放进 U 盘即可在任意电脑上双击运行，自带交互式首启配置向导，原生兼容 OpenAI Chat Completions 与 Responses 双协议，专为 DeepSeek、GLM、Qwen、Kimi、Claude、GPT 等各类官方与中转模型网关打磨。
 
 > 当前版本 **v3.6.0**：可在 [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) 直接下载 `mcx-windows-x86_64.exe`，免编译运行。
+
+<!-- TODO(screenshot): 真机 TUI 截图 / GIF 放这里（例如 docs/assets/tui.png），来自锁屏外的交互式终端会话 -->
+
+### 架构一览
+
+```mermaid
+flowchart LR
+    CLI["mcx-cli<br/>入口 · TTY/管道路由 · 向导 · serve.rs"]
+    TUI["mcx-tui<br/>差分视口 · Markdown · 输入总线 · 弹窗"]
+    CORE["mcx-core<br/>Agent 主循环 · 14 工具 · 审批 · undo · subagent"]
+    GW["mcx-gw<br/>HTTP 连接池 · SSE · chat/completions + responses"]
+    WIN["mcx-win<br/>唯一平台层：Win32 桌面控制 · 热键 · 剪贴板"]
+    AND["mcx-android-ffi + android/<br/>JNI 桥 · Kotlin 双模 App"]
+    API(("任意 OpenAI 兼容网关<br/>DeepSeek · GLM · Qwen · Claude · GPT · OpenRouter"))
+
+    CLI --> TUI --> CORE --> GW --> API
+    CLI --> WIN
+    TUI --> WIN
+    CORE --> WIN
+    AND --> CORE
+    AND --> WIN
+```
 
 ## 核心特性
 

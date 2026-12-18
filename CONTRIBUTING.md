@@ -15,11 +15,12 @@ Thank you for your interest in contributing to Mcx-Rust. Before opening a pull r
 Before submitting a PR, ensure all workspace checks pass cleanly with zero warnings:
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
 ```
+
+> Formatting: run `cargo fmt` on the files you touch, but the full workspace is not currently fmt-enforced as a merge gate.
 
 For TUI changes:
 - Add deterministic layout assertions using the virtual screen harness in `crates/mcx-tui/src/screen.rs` where applicable.

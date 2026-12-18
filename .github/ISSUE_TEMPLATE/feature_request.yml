@@ -1,0 +1,29 @@
+name: 💡 Feature request
+description: Suggest an idea or improvement for Mcx-Rust.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Mcx-Rust keeps a deliberately small footprint (single binary, no MCP / plugin runtime — see the Non-Goals in the README).
+        Before filing, check whether your idea fits those constraints.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do that is awkward or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like it to work?
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds, other tools, or why they fall short.
