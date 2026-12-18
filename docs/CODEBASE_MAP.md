@@ -1,6 +1,6 @@
 # MCX-Rust Codebase Map (`mcx-rust-oss`)
 
-> **Snapshot**: `2026-12-18` (**MCX v3.6.0**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.08 MiB` Release, 183 tests)
+> **Snapshot**: `2026-12-18` (**MCX v3.6.1**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.10 MiB` Release, 185 tests)
 > **Usage**: Read this map FIRST instead of scanning all 24k+ lines. Always `view_file` target lines before patching, check **§2 Coupling Chains**, and **after any feature/tool/prompt update, verify & sync `prompt.rs`, `tools/mod.rs`, `README*`, `AGENTS.md`, and this map** (keep map <= 18 KB).
 
 ## 1. Architecture & Hard Rules
@@ -68,14 +68,14 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 - `slash.rs` (104L): `SlashCmd<'a>`, `parse_slash`, `strip_invisible`.
 - `state.rs` (~620L): `AppState`, `LineAction`, `needs_cancel_guard`, `adopt_session`, `format_status_card`, `apply_workspace_switch`, `record_workspace_switch`, `resolve_cd_path`, `toggle_approval_mode`, `apply_model_switch`, `replayable`, `format_help_card`.
 - `commands.rs` (1,015L): `AppState::handle_input_line*` (slash match incl. `/cd -`, `/copy`, `/mouse` + job notice prepend + `run_agent_turn`).
-- `agent.rs` (~1.43kL): `AskUserOption`, `AskUserAnswer`, `UiSink`, `TurnWatchdog` (shell non-zero decoupled), `prune_old_images`, `strip_old_reasoning`, `filter_duplicate_tool_calls`, `trim_old_tool_outputs`, `format_tool_label`, `run_ask_user_tool`, `build_tool_batches`, `run_agent_turn`.
+- `agent.rs` (~1.7kL): `AskUserOption`, `AskUserAnswer`, `UiSink`, `TurnWatchdog` (shell non-zero decoupled), `prune_old_images`, `strip_old_reasoning`, `filter_duplicate_tool_calls`, `trim_old_tool_outputs`, `format_tool_label`, `run_ask_user_tool`, `build_tool_batches`, `run_agent_turn`.
 - `approval.rs` (~700L): `ApprovalMode`, `RiskLevel`, `ApprovalRequest`, `ApprovalDecision`, `ApprovalGate` (`classify` incl. L0 `ask_user`, `check`, independent `computer_mode`), `is_high_risk_command`, `is_high_risk_computer_keys`, `is_path_inside_workspace`.
 - `subagent.rs` (~260L): `subagent_schemas`, `run_subagent_tool` (5 read-only tools via `execute_readonly_tool`, no recursion).
 - `jobs.rs` (537L): `JobManager` (`spawn`, `adopt`, `drain_completed_notices`, `list`, `logs` [running PID/elapsed hint], `stop`, `stop_all`), `JobStatus` (`unwrap_or(-1)` -> `exited(unknown)`), `spawn_ring_reader`.
 - `undo.rs` (296L): `UndoStack` (max 20 turns: `begin_turn`, `snapshot`, `restore_in_turn`, `format_last_diff`, `commit_turn`, `undo_last`).
 - `tools/mod.rs` (~1.46kL): `ToolName` (14 tools, incl. `AskUser`, `UndoHistory`), `ToolResult`, `WindowInfo`, `CaptureMeta`, `MouseButton`, `MouseOp`, `PlatformHooks`, `DefaultPosixPlatform`, `middle_truncate`, `tool_schemas` (13 base), `tool_schemas_for` (14 w/ `computer`), `is_parallel_safe_tool`, `ToolContext`, `execute_readonly_tool`, `execute_tool`.
 - `tools/computer.rs` (~1.16kL): `ComputerSession`, `BUILTIN_DENY_PROCESSES`, `computer_tool_schema`, `resolve_physical_point`, `match_window`, `format_visible_windows_brief`, `format_computer_label`, `run_computer_tool` (10 actions incl. `double_click`, `wait_ms`, `auto_screenshot`).
-- `tools/edit.rs` (~910L): `mtime_of`, `plan_edits` (4-level fuzzy + reindent + conditional stale-mtime fuzzy guard), `apply_edit_plan`, `edit_file_tool`, `write_file_tool` (post-write byte-length check).
+- `tools/edit.rs` (~1.1kL): `mtime_of`, `plan_edits` (4-level fuzzy + reindent + conditional stale-mtime fuzzy guard), `apply_edit_plan`, `edit_file_tool`, `write_file_tool` (post-write byte-length check).
 - `tools/fs_tools.rs` (~790L): `glob_to_regex`, `read_file_tool`, `read_many_files_tool`, `list_files_tool`, `search_files_tool` (`rg --no-config`, >200 match per-file banner + round-robin sampling, `files_only: true`), `load_image_data_url`, `extract_prompt_image_paths`, `view_image_tool`.
 - `tools/shell.rs` (561L): `clean_shell_text`, `is_dangerous_command`, `writes_to_disk`, `resolve_shell_cd`, `collect_shell_snapshot_targets`, `run_shell`, `run_shell_with_yield`.
 - `tools/web.rs` (~230L): `web_fetch_tool` (browser headers, 2 cancel-aware retries, newline-preserving `strip_html` + entity decode, keyless DuckDuckGo/Bing HTML search via `query`).

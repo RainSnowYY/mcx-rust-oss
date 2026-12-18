@@ -673,7 +673,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mcx-android-ffi"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "jni",
  "mcx-core",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "mcx-cli"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "clap",
  "mcx-core",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "mcx-core"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "base64 0.22.1",
  "mcx-gw",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "mcx-gw"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "reqwest",
  "serde",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "mcx-tui"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "crossterm",
  "mcx-core",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "mcx-win"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "base64 0.22.1",
  "mcx-core",

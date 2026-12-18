@@ -12,7 +12,7 @@
 
 **Mcx-Rust** (`mcx` / `mcxr`) is a minimalist CLI coding agent built in pure Rust. It compiles down to a **~3 MB standalone binary** with zero runtime dependencies (no Node.js, no Python, no external DLLs). Drop it onto a USB drive, launch it anywhere, and connect it to any OpenAI-compatible Chat Completions or Responses API gateway (DeepSeek, GLM, Qwen, Kimi, Claude, GPT, etc.).
 
-> Current version **v3.6.0** — grab `mcx-windows-x86_64.exe` from [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) and run it without building.
+> Current version **v3.6.1** — grab `mcx-windows-x86_64.exe` from [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) and run it without building.
 
 <!-- TODO(screenshot): add a real TUI screenshot / GIF here once captured from an interactive terminal session, e.g. docs/assets/tui.png -->
 

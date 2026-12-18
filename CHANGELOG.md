@@ -2,6 +2,16 @@
 
 All notable changes to Mcx-Rust will be documented in this file.
 
+## [3.6.1] - 2026-12-18
+
+### Fixed
+- **UTF-8 slicing crash in `edit_file` reindentation**: removing a multi-byte indent prefix (e.g. full-width spaces `\u{3000}`) could slice inside a char and abort the process under `panic = "abort"`; byte counts now snap to a UTF-8 char boundary first.
+
+### Changed (structure only — no behavior change)
+- **`tools/edit.rs`**: `edit_file` / `write_file` arguments are now typed `Deserialize` structs (behind lenient adapters that keep the old argument-tolerant coercion); `plan_edits` split into `parse_edits` → `group_by_file` → `stage_file` → `apply_one_edit`; exact / trim-fuzzy / Unicode matchers merged into one projected matcher with whole-file normalization cached per stage; `lexical_normalize` shared by stamp & group keys; `find_closest_hint` split into candidate picking and diagnostic rendering; `write_file` delete branch reads the file once.
+- **`agent.rs`**: `run_agent_turn` split into `prepare_turn` / `call_model_step` / `record_model_reply` / `ToolStep::run` (+ parallel & serial batch helpers) / `flush_pending`; parallel and serial tool tails unified in `ToolStep::finish_tool`; serial dispatch uses `match ToolName`; shared `parse_args` helpers; folding ratios, fan-out caps, retry budget and watchdog thresholds are named constants; inline semaphore-or-cancel `select!` extracted as `acquire_or_cancel`.
+- **`AGENTS.md`**: delivery checklist now includes `cargo clippy --workspace --all-targets -- -D warnings`.
+
 ## [3.6.0] - 2026-12-18
 
 ### Added

@@ -29,6 +29,7 @@
 Run these commands after any Rust change and confirm **0 errors, 0 warnings**:
 
 ```bash
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check -p mcx-android-ffi
 ```

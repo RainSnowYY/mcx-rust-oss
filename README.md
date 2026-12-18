@@ -12,7 +12,7 @@
 
 **Mcx-Rust**（`mcx` / `mcxr`）是一个用纯 Rust 编写的极简终端 AI 编程助手。整个 Release 产物压缩在 **~3 MB 单文件**内，无需 Node.js、Python 或外部运行库，放进 U 盘即可在任意电脑上双击运行，自带交互式首启配置向导，原生兼容 OpenAI Chat Completions 与 Responses 双协议，专为 DeepSeek、GLM、Qwen、Kimi、Claude、GPT 等各类官方与中转模型网关打磨。
 
-> 当前版本 **v3.6.0**：可在 [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) 直接下载 `mcx-windows-x86_64.exe`，免编译运行。
+> 当前版本 **v3.6.1**：可在 [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) 直接下载 `mcx-windows-x86_64.exe`，免编译运行。
 
 <!-- TODO(screenshot): 真机 TUI 截图 / GIF 放这里（例如 docs/assets/tui.png），来自锁屏外的交互式终端会话 -->
 
