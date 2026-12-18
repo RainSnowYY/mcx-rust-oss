@@ -2,10 +2,13 @@
 //! and `write_file` (create / rewrite / delete with auto-undo snapshot).
 
 use crate::undo::UndoStack;
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -89,23 +92,26 @@ pub fn mtime_of(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-/// Canonicalized / lexically-normalized key for `read_stamps` so `./src/a.rs`, `src\a.rs`,
-/// and `src/a.rs` always hit the same `mtime` stale-guard entry on every platform.
-pub fn canonical_stamp_path(abs: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(abs) {
-        return c;
-    }
+/// Lexically normalized absolute path: drops `.` segments and resolves `..` without
+/// touching the filesystem (used as the canonicalization fallback).
+fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for comp in abs.components() {
+    for comp in path.components() {
         match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::CurDir => {}
+            Component::ParentDir => {
                 out.pop();
             }
             other => out.push(other.as_os_str()),
         }
     }
     out
+}
+
+/// Canonicalized / lexically-normalized key for `read_stamps` so `./src/a.rs`, `src\a.rs`,
+/// and `src/a.rs` always hit the same `mtime` stale-guard entry on every platform.
+pub fn canonical_stamp_path(abs: &Path) -> PathBuf {
+    fs::canonicalize(abs).unwrap_or_else(|_| lexical_normalize(abs))
 }
 
 fn find_read_stamp(
@@ -151,55 +157,28 @@ fn normalize_unicode_punct(s: &str) -> String {
         .collect()
 }
 
-fn find_all_matches_normalized(haystack: &[String], needle: &[String]) -> Vec<usize> {
-    let mut hits = Vec::new();
+/// Indices where `needle` occurs as a contiguous block inside `haystack`.
+fn block_hits<T: PartialEq>(haystack: &[T], needle: &[T]) -> Vec<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
-        return hits;
+        return Vec::new();
     }
-    let norm_needle: Vec<String> = needle.iter().map(|l| normalize_unicode_punct(l)).collect();
-    for i in 0..=(haystack.len() - needle.len()) {
-        let mut ok = true;
-        for j in 0..needle.len() {
-            if normalize_unicode_punct(&haystack[i + j]) != norm_needle[j] {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            hits.push(i);
-        }
-    }
-    hits
+    (0..=haystack.len() - needle.len())
+        .filter(|&i| haystack[i..i + needle.len()] == needle[..])
+        .collect()
 }
 
-fn find_all_matches(haystack: &[String], needle: &[String], fuzzy: bool) -> Vec<usize> {
-    let mut hits = Vec::new();
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return hits;
-    }
-    for i in 0..=(haystack.len() - needle.len()) {
-        let mut ok = true;
-        for j in 0..needle.len() {
-            let a = if fuzzy {
-                haystack[i + j].trim()
-            } else {
-                haystack[i + j].as_str()
-            };
-            let b = if fuzzy {
-                needle[j].trim()
-            } else {
-                needle[j].as_str()
-            };
-            if a != b {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            hits.push(i);
-        }
-    }
-    hits
+/// The single contiguous matcher behind every matching rung. `key` projects each line
+/// exactly once (never per sliding window), so exact matching borrows, trim-fuzzy
+/// matching only trims, and Unicode normalization extracts are amortized over the file.
+/// The caller projects the file once too (see `StagedDoc::normalized_lines`).
+fn find_all_matches<'a>(
+    haystack: &'a [String],
+    needle: &'a [String],
+    key: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Vec<usize> {
+    let hay: Vec<Cow<'a, str>> = haystack.iter().map(|l| key(l)).collect();
+    let ndl: Vec<Cow<'a, str>> = needle.iter().map(|l| key(l)).collect();
+    block_hits(&hay, &ndl)
 }
 
 /// Strip `NNN: ` prefixes when every line of `old_lines` has consecutive line numbers from `read_file`.
@@ -237,6 +216,17 @@ fn leading_ws(s: &str) -> &str {
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     &s[..end]
+}
+
+/// Longest prefix of `s` that is at most `limit` bytes **and** ends on a UTF-8 char
+/// boundary. Leading whitespace is not necessarily ASCII (e.g. `\u{3000}` is 3 bytes),
+/// so byte-counted slicing must be snapped back to a char boundary first.
+fn floor_char_boundary(s: &str, limit: usize) -> usize {
+    let mut cut = limit.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
 }
 
 fn reindent_replacement(
@@ -277,8 +267,8 @@ fn reindent_replacement(
                 out.push_str(l);
                 out
             } else {
-                let remove = leading_ws(l).len().min((-delta) as usize);
-                l[remove..].to_string()
+                let cut = floor_char_boundary(leading_ws(l), (-delta) as usize);
+                l[cut..].to_string()
             }
         })
         .collect()
@@ -291,27 +281,29 @@ fn char_slice(s: &str, start_char: usize, end_char: usize) -> String {
         .collect()
 }
 
-fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
-    let cands: Vec<(usize, &str)> = old_lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (i, l.trim()))
-        .filter(|(_, l)| l.chars().count() >= 6)
-        .collect();
-    if cands.is_empty() {
-        return String::new();
-    }
+/// Number of leading chars two lines share (used to point at the first divergence).
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
 
-    struct Best<'a> {
-        i: usize,
-        l: &'a str,
-        at: usize,
-        score: f64,
-        weight: f64,
-    }
+/// Best candidate line from `old_lines` for diagnosing a failed match.
+struct ClosestLine<'a> {
+    old_idx: usize,
+    old_text: &'a str,
+    file_idx: usize,
+    score: f64,
+    weight: f64,
+}
 
-    let mut best: Option<Best> = None;
-    for (i, cand) in cands {
+/// Stage 1 of the miss diagnostic: pick which `old_lines` entry is closest to a line of
+/// the file (exact equality scores 100, containment scores 50 + a length tiebreak).
+fn pick_closest_line<'a>(file_lines: &[String], old_lines: &'a [String]) -> Option<ClosestLine<'a>> {
+    let mut best: Option<ClosestLine<'a>> = None;
+    for (i, raw) in old_lines.iter().enumerate() {
+        let cand = raw.trim();
+        if cand.chars().count() < 6 {
+            continue;
+        }
         let mut score = 0.0f64;
         let mut at = 0usize;
         for (j, fl) in file_lines.iter().enumerate() {
@@ -333,23 +325,28 @@ fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
             }
         }
         let weight = score + (cand.len().min(40) as f64) / 1000.0;
-        if score > 0.0 && best.as_ref().map(|b| weight > b.weight).unwrap_or(true) {
-            best = Some(Best {
-                i,
-                l: cand,
-                at,
+        if score > 0.0 && best.as_ref().is_none_or(|b| weight > b.weight) {
+            best = Some(ClosestLine {
+                old_idx: i,
+                old_text: cand,
+                file_idx: at,
                 score,
                 weight,
             });
         }
     }
+    best
+}
 
-    let Some(best) = best else {
-        return String::new();
-    };
-
-    let s = best.at.saturating_sub(2);
-    let e = file_lines.len().min(best.at + old_lines.len().max(2) + 2);
+/// Stage 2 of the miss diagnostic: render "expected vs actual" at the first differing
+/// char plus the surrounding file preview.
+fn render_closest_hint(
+    file_lines: &[String],
+    old_lines: &[String],
+    best: &ClosestLine<'_>,
+) -> String {
+    let s = best.file_idx.saturating_sub(2);
+    let e = file_lines.len().min(best.file_idx + old_lines.len().max(2) + 2);
     let preview: String = file_lines[s..e]
         .iter()
         .enumerate()
@@ -357,9 +354,10 @@ fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut diag = String::new();
-    if (best.score - 100.0).abs() < f64::EPSILON {
-        let start_rel = best.at as isize - best.i as isize;
+    let diag = if (best.score - 100.0).abs() < f64::EPSILON {
+        // First line matched: point at the first following line that diverges.
+        let start_rel = best.file_idx as isize - best.old_idx as isize;
+        let mut message = String::new();
         for (k, old_l) in old_lines.iter().enumerate() {
             let pos = start_rel + k as isize;
             let want = old_l.trim();
@@ -371,12 +369,8 @@ fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
             if want == got {
                 continue;
             }
-            let ch = want
-                .chars()
-                .zip(got.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
-            diag = format!(
+            let ch = common_prefix_chars(want, got);
+            message = format!(
                 "\n首行对上了，但你的第 {} 行与文件第 {} 行对不上，从第 {} 个字符开始不同：\n  期望：…{}\n  实际：…{}",
                 k + 1,
                 pos + 1,
@@ -386,23 +380,20 @@ fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
             );
             break;
         }
+        message
     } else {
-        let expected = best.l;
-        let actual = file_lines[best.at].trim();
-        let ch = expected
-            .chars()
-            .zip(actual.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        diag = format!(
+        let expected = best.old_text;
+        let actual = file_lines[best.file_idx].trim();
+        let ch = common_prefix_chars(expected, actual);
+        format!(
             "\n最接近的是你的第 {} 行 ↔ 文件第 {} 行，从第 {} 个字符开始不同：\n  期望：…{}\n  实际：…{}",
-            best.i + 1,
-            best.at + 1,
+            best.old_idx + 1,
+            best.file_idx + 1,
             ch,
             char_slice(expected, ch.saturating_sub(20), ch + 30),
             char_slice(actual, ch.saturating_sub(20), ch + 30),
-        );
-    }
+        )
+    };
 
     format!(
         "{}\n文件里最接近的片段（第 {}-{} 行）：\n{}",
@@ -413,6 +404,105 @@ fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
     )
 }
 
+fn find_closest_hint(file_lines: &[String], old_lines: &[String]) -> String {
+    match pick_closest_line(file_lines, old_lines) {
+        Some(best) => render_closest_hint(file_lines, old_lines, &best),
+        None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool argument shapes (typed; the wire adapters stay tolerant of loosely typed
+// fields so a model emitting `null` / a number / a wrong type degrades to the
+// documented default instead of failing the whole call).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct SingleEditArg {
+    #[serde(default, deserialize_with = "opt_trimmed_string")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    old_text: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    new_text: String,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    replace_all: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EditArgs {
+    #[serde(default, deserialize_with = "opt_trimmed_string")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt_string")]
+    old_text: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt_string")]
+    new_text: Option<String>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    replace_all: bool,
+    #[serde(default, deserialize_with = "lenient_edits")]
+    edits: Option<Vec<SingleEditArg>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WriteFileArgs {
+    #[serde(default, deserialize_with = "opt_trimmed_string")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    content: String,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    delete: bool,
+}
+
+fn lenient_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
+}
+
+fn lenient_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(ToOwned::to_owned))
+}
+
+fn opt_trimmed_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+fn lenient_edits<'de, D>(deserializer: D) -> Result<Option<Vec<SingleEditArg>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_array().map(|items| {
+        items
+            .iter()
+            .map(|item| serde_json::from_value(item.clone()).unwrap_or_default())
+            .collect()
+    }))
+}
+
+/// One edit after both accepted argument shapes (`edits` array / top-level pair) are
+/// normalized into the same form.
 struct SingleEdit {
     path: Option<String>,
     old_text: String,
@@ -433,19 +523,7 @@ pub struct PlannedFileEdit {
 }
 
 fn normalize_group_key(abs: &Path) -> String {
-    let canon = fs::canonicalize(abs).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for comp in abs.components() {
-            match comp {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    });
+    let canon = fs::canonicalize(abs).unwrap_or_else(|_| lexical_normalize(abs));
     let s = canon.to_string_lossy().replace('\\', "/");
     if std::path::MAIN_SEPARATOR == '\\' {
         s.to_ascii_lowercase()
@@ -454,56 +532,43 @@ fn normalize_group_key(abs: &Path) -> String {
     }
 }
 
-/// Phase 1 (pure validation & patch computation): validates every edit across every target file,
-/// computes fuzzy matches, reindentation, and diff hunks without touching disk.
+/// Phase 1 (pure validation & patch computation): validates every edit across every target
+/// file, computes fuzzy matches, reindentation, and diff hunks without touching disk.
 pub fn plan_edits(
     args: &Value,
     cwd: &Path,
     read_stamps: &HashMap<PathBuf, Option<SystemTime>>,
 ) -> Result<Vec<PlannedFileEdit>, String> {
-    let default_path = args
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let (default_path, edits) = parse_edits(args)?;
+    let groups = group_by_file(cwd, &default_path, edits)?;
+    groups
+        .into_iter()
+        .map(|group| stage_file(group, read_stamps))
+        .collect()
+}
 
+/// Normalize both accepted argument shapes (`edits: [...]` or top-level
+/// `old_text`/`new_text`) into one ordered edit list.
+fn parse_edits(args: &Value) -> Result<(String, Vec<SingleEdit>), String> {
+    let args: EditArgs = serde_json::from_value(args.clone()).unwrap_or_default();
+    let default_path = args.path.unwrap_or_default();
     let mut edits: Vec<SingleEdit> = Vec::new();
-    if let Some(arr) = args.get("edits").and_then(Value::as_array) {
-        for item in arr {
+
+    if let Some(items) = args.edits {
+        for item in items {
             edits.push(SingleEdit {
-                path: item
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                old_text: item
-                    .get("old_text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                new_text: item
-                    .get("new_text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                replace_all: item
-                    .get("replace_all")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                path: item.path,
+                old_text: item.old_text,
+                new_text: item.new_text,
+                replace_all: item.replace_all,
             });
         }
-    } else if args.get("old_text").and_then(Value::as_str).is_some()
-        && args.get("new_text").and_then(Value::as_str).is_some()
-    {
+    } else if args.old_text.is_some() && args.new_text.is_some() {
         edits.push(SingleEdit {
             path: None,
-            old_text: args["old_text"].as_str().unwrap_or("").to_string(),
-            new_text: args["new_text"].as_str().unwrap_or("").to_string(),
-            replace_all: args
-                .get("replace_all")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            old_text: args.old_text.unwrap_or_default(),
+            new_text: args.new_text.unwrap_or_default(),
+            replace_all: args.replace_all,
         });
     }
 
@@ -513,16 +578,30 @@ pub fn plan_edits(
     if default_path.is_empty() && !edits.iter().any(|e| e.path.is_some()) {
         return Err("缺少 path 参数".to_string());
     }
+    Ok((default_path, edits))
+}
 
-    // Group edits by canonicalized/normalized absolute target path while preserving order
-    type EditGroup<'a> = (String, PathBuf, Vec<(usize, &'a SingleEdit)>);
-    let mut group_order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, EditGroup<'_>> = HashMap::new();
-    for (idx, ed) in edits.iter().enumerate() {
-        let rel = ed
+/// All edits targeting one file, in first-seen order; the stored index is the 0-based
+/// edit position (reported 1-based in error messages).
+struct EditGroup {
+    rel: String,
+    abs: PathBuf,
+    edits: Vec<(usize, SingleEdit)>,
+}
+
+/// Group edits by canonicalized/normalized absolute path while preserving first-seen order.
+fn group_by_file(
+    cwd: &Path,
+    default_path: &str,
+    edits: Vec<SingleEdit>,
+) -> Result<Vec<EditGroup>, String> {
+    let mut groups: Vec<EditGroup> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    for (idx, edit) in edits.into_iter().enumerate() {
+        let rel = edit
             .path
             .as_deref()
-            .unwrap_or(&default_path)
+            .unwrap_or(default_path)
             .trim()
             .to_string();
         if rel.is_empty() {
@@ -530,169 +609,219 @@ pub fn plan_edits(
         }
         let abs = cwd.join(&rel);
         let key = normalize_group_key(&abs);
-        groups
-            .entry(key)
-            .or_insert_with_key(|k| {
-                group_order.push(k.clone());
-                (rel, abs, Vec::new())
-            })
-            .2
-            .push((idx, ed));
+        match index_by_key.entry(key) {
+            Entry::Occupied(slot) => groups[*slot.get()].edits.push((idx, edit)),
+            Entry::Vacant(slot) => {
+                slot.insert(groups.len());
+                groups.push(EditGroup {
+                    rel,
+                    abs,
+                    edits: vec![(idx, edit)],
+                });
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// Mutable staging state for one file: the in-memory line buffer plus every note and
+/// hunk accumulated while replaying the file's edits in order.
+struct StagedDoc {
+    rel: String,
+    lines: Vec<String>,
+    norm_lines: Option<Vec<String>>,
+    hunks: Vec<DiffHunk>,
+    notes: Vec<String>,
+    seen_notes: HashSet<String>,
+    applied: usize,
+    is_stale: bool,
+}
+
+impl StagedDoc {
+    fn add_note(&mut self, note: impl Into<String>) {
+        let note = note.into();
+        if self.seen_notes.insert(note.clone()) {
+            self.notes.push(note);
+        }
     }
 
-    // Stage EVERY file before touching disk (multi-file atomic)
-    let mut staged: Vec<PlannedFileEdit> = Vec::new();
-    for key in &group_order {
-        let (rel, abs, list) = &groups[key];
-        if !abs.exists() {
-            return Err(format!("文件不存在：{}（新建文件请用 write_file）", rel));
+    /// Whole-file Unicode normalization, computed once on first use and invalidated
+    /// after every edit (so repeated fallback searches never re-normalize per window).
+    fn normalized_lines(&mut self) -> &[String] {
+        if self.norm_lines.is_none() {
+            let normalized: Vec<String> =
+                self.lines.iter().map(|l| normalize_unicode_punct(l)).collect();
+            self.norm_lines = Some(normalized);
         }
-        let bytes = fs::read(abs).map_err(|e| format!("读取 {} 失败：{}", rel, e))?;
-        // Strip a UTF-8 BOM before matching: otherwise the first line never matches the
-        // model's `old_text`, and every edit to a BOM-prefixed file fails mysteriously.
-        let bytes = bytes
-            .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
-            .map(|b| b.to_vec())
-            .unwrap_or(bytes);
-        let original = String::from_utf8(bytes).map_err(|_| {
+        self.norm_lines.as_deref().unwrap_or(&[])
+    }
+}
+
+/// Read one target file and replay its edits purely in memory (BOM stripping, CRLF
+/// preservation, stale-mtime guard and UTF-8 validation all enforced here).
+fn stage_file(
+    group: EditGroup,
+    read_stamps: &HashMap<PathBuf, Option<SystemTime>>,
+) -> Result<PlannedFileEdit, String> {
+    let EditGroup { rel, abs, edits } = group;
+    if !abs.exists() {
+        return Err(format!("文件不存在：{}（新建文件请用 write_file）", rel));
+    }
+    let bytes = fs::read(&abs).map_err(|e| format!("读取 {} 失败：{}", rel, e))?;
+    // Strip a UTF-8 BOM before matching: otherwise the first line never matches the
+    // model's `old_text`, and every edit to a BOM-prefixed file fails mysteriously.
+    let bytes = bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
+        .map(|b| b.to_vec())
+        .unwrap_or(bytes);
+    let original = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{} 不是合法 UTF-8（可能是 GBK 等编码），写回会把中文改成乱码，已拒绝修改。请改用 shell 处理，或先转成 UTF-8。",
+            rel
+        )
+    })?;
+    let had_crlf = original.contains("\r\n");
+    let normalized = original.replace("\r\n", "\n");
+    let mut doc = StagedDoc {
+        rel,
+        lines: normalized.split('\n').map(ToString::to_string).collect(),
+        norm_lines: None,
+        hunks: Vec::new(),
+        notes: Vec::new(),
+        seen_notes: HashSet::new(),
+        applied: 0,
+        is_stale: false,
+    };
+    if let Some(note) = stale_note(&abs, read_stamps) {
+        doc.is_stale = true;
+        doc.add_note(note);
+    }
+
+    for (idx, edit) in &edits {
+        apply_one_edit(&mut doc, *idx, edit)?;
+    }
+
+    let mut hunks = doc.hunks;
+    hunks.reverse();
+    let line_count = doc.lines.len();
+    let output = doc.lines.join(if had_crlf { "\r\n" } else { "\n" });
+    Ok(PlannedFileEdit {
+        rel: doc.rel,
+        abs,
+        output,
+        line_count,
+        applied: doc.applied,
+        hunks,
+        notes: doc.notes,
+    })
+}
+
+/// Apply a single edit to the staged document.
+///
+/// Matching ladder (each rung records a note when used):
+///   1. exact match
+///   2. `NNN: ` read_file line-number prefixes stripped, then exact
+///   3. trim-fuzzy match (indentation / trailing whitespace differs)
+///   4. Unicode punctuation / space normalization
+///
+/// Rungs 3–4 are disabled when the file changed on disk since `read_file` (stale guard).
+fn apply_one_edit(doc: &mut StagedDoc, idx: usize, edit: &SingleEdit) -> Result<(), String> {
+    let old_norm = edit.old_text.replace("\r\n", "\n");
+    let new_norm = edit.new_text.replace("\r\n", "\n");
+    if old_norm.is_empty() {
+        return Err(format!("第 {} 处修改的 old_text 为空", idx + 1));
+    }
+    let mut old_lines: Vec<String> = old_norm.split('\n').map(ToString::to_string).collect();
+    let new_lines: Vec<String> = new_norm.split('\n').map(ToString::to_string).collect();
+
+    let mut hits = find_all_matches(&doc.lines, &old_lines, Cow::Borrowed);
+    let mut used_fuzzy = false;
+
+    if hits.is_empty() {
+        if let Some(denumbered) = strip_read_line_numbers(&old_lines) {
+            let h = find_all_matches(&doc.lines, &denumbered, Cow::Borrowed);
+            if !h.is_empty() {
+                hits = h;
+                old_lines = denumbered;
+                doc.add_note("已忽略 old_text 里的行号");
+            }
+        }
+    }
+
+    // Conditional mtime stale guard: when the file changed externally after `read_file`,
+    // allow only exact matches and disable fuzzy matching to prevent mis-edits.
+    if hits.is_empty() && !doc.is_stale {
+        let h = find_all_matches(&doc.lines, &old_lines, |l| Cow::Borrowed(l.trim()));
+        if !h.is_empty() {
+            hits = h;
+            used_fuzzy = true;
+            doc.add_note("原片段对不上，用了模糊匹配并自动对齐缩进");
+        }
+    }
+
+    if hits.is_empty() && !doc.is_stale {
+        let norm_needle: Vec<String> =
+            old_lines.iter().map(|l| normalize_unicode_punct(l)).collect();
+        let h = block_hits(doc.normalized_lines(), &norm_needle);
+        if !h.is_empty() {
+            hits = h;
+            used_fuzzy = true;
+            doc.add_note("原片段含 Unicode 标点/空格差异，已归一化匹配并对齐缩进");
+        }
+    }
+
+    if hits.is_empty() {
+        let hint = find_closest_hint(&doc.lines, &old_lines);
+        return Err(if doc.is_stale {
             format!(
-                "{} 不是合法 UTF-8（可能是 GBK 等编码），写回会把中文改成乱码，已拒绝修改。请改用 shell 处理，或先转成 UTF-8。",
-                rel
+                "文件 {} 在你上次 read_file 后已被外部修改，已禁用模糊匹配；第 {} 处 old_text 未能精确命中，请先重新 read_file 确认最新内容。{}",
+                doc.rel,
+                idx + 1,
+                hint
             )
-        })?;
-        let had_crlf = original.contains("\r\n");
-        let normalized = original.replace("\r\n", "\n");
-        let mut file_lines: Vec<String> = normalized.split('\n').map(ToString::to_string).collect();
-        let mut diff_hunks: Vec<DiffHunk> = Vec::new();
-        let mut note_set: HashSet<String> = HashSet::new();
-        let mut notes: Vec<String> = Vec::new();
-        let is_stale = if let Some(sn) = stale_note(abs, read_stamps) {
-            note_set.insert(sn.clone());
-            notes.push(sn);
-            true
         } else {
-            false
-        };
-        let mut applied = 0usize;
-
-        for (idx, ed) in list {
-            let old_norm = ed.old_text.replace("\r\n", "\n");
-            let new_norm = ed.new_text.replace("\r\n", "\n");
-            if old_norm.is_empty() {
-                return Err(format!("第 {} 处修改的 old_text 为空", idx + 1));
-            }
-            let mut old_lines: Vec<String> =
-                old_norm.split('\n').map(ToString::to_string).collect();
-            let new_lines: Vec<String> = new_norm.split('\n').map(ToString::to_string).collect();
-
-            let mut hits = find_all_matches(&file_lines, &old_lines, false);
-            let mut used_fuzzy = false;
-
-            if hits.is_empty() {
-                if let Some(denumbered) = strip_read_line_numbers(&old_lines) {
-                    let h = find_all_matches(&file_lines, &denumbered, false);
-                    if !h.is_empty() {
-                        hits = h;
-                        old_lines = denumbered;
-                        let n = "已忽略 old_text 里的行号".to_string();
-                        if note_set.insert(n.clone()) {
-                            notes.push(n);
-                        }
-                    }
-                }
-            }
-
-            // Conditional mtime stale guard: when the file changed externally after `read_file`,
-            // allow only exact unique matches and disable fuzzy matching to prevent mis-edits.
-            if hits.is_empty() && !is_stale {
-                let h = find_all_matches(&file_lines, &old_lines, true);
-                if !h.is_empty() {
-                    hits = h;
-                    used_fuzzy = true;
-                    let n = "原片段对不上，用了模糊匹配并自动对齐缩进".to_string();
-                    if note_set.insert(n.clone()) {
-                        notes.push(n);
-                    }
-                }
-            }
-
-            if hits.is_empty() && !is_stale {
-                let h = find_all_matches_normalized(&file_lines, &old_lines);
-                if !h.is_empty() {
-                    hits = h;
-                    used_fuzzy = true;
-                    let n = "原片段含 Unicode 标点/空格差异，已归一化匹配并对齐缩进".to_string();
-                    if note_set.insert(n.clone()) {
-                        notes.push(n);
-                    }
-                }
-            }
-
-            if hits.is_empty() {
-                let hint = find_closest_hint(&file_lines, &old_lines);
-                if is_stale {
-                    return Err(format!(
-                        "文件 {} 在你上次 read_file 后已被外部修改，已禁用模糊匹配；第 {} 处 old_text 未能精确命中，请先重新 read_file 确认最新内容。{}",
-                        rel,
-                        idx + 1,
-                        hint
-                    ));
-                }
-                return Err(format!(
-                    "在 {} 中找不到第 {} 处 old_text（请核对内容，或缩小上下文重新替换）。{}",
-                    rel,
-                    idx + 1,
-                    hint
-                ));
-            }
-
-            if hits.len() > 1 && !ed.replace_all {
-                let line_nums: String = hits
-                    .iter()
-                    .map(|h| (h + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "第 {} 处 old_text 在 {} 中匹配了 {} 处（第 {} 行），请多带 1-2 行上下文，或传 replace_all: true",
-                    idx + 1,
-                    rel,
-                    hits.len(),
-                    line_nums
-                ));
-            }
-
-            for &pos in hits.iter().rev() {
-                let matched_orig = file_lines[pos..pos + old_lines.len()].to_vec();
-                let final_new = if used_fuzzy {
-                    reindent_replacement(&matched_orig, &old_lines, &new_lines)
-                } else {
-                    new_lines.clone()
-                };
-                diff_hunks.push(DiffHunk {
-                    start_line: pos + 1,
-                    removed: matched_orig,
-                    added: final_new.clone(),
-                });
-                file_lines.splice(pos..pos + old_lines.len(), final_new);
-                applied += 1;
-            }
-        }
-
-        diff_hunks.reverse();
-        let line_count = file_lines.len();
-        let output = file_lines.join(if had_crlf { "\r\n" } else { "\n" });
-        staged.push(PlannedFileEdit {
-            rel: rel.clone(),
-            abs: abs.clone(),
-            output,
-            line_count,
-            applied,
-            hunks: diff_hunks,
-            notes,
+            format!(
+                "在 {} 中找不到第 {} 处 old_text（请核对内容，或缩小上下文重新替换）。{}",
+                doc.rel,
+                idx + 1,
+                hint
+            )
         });
     }
 
-    Ok(staged)
+    if hits.len() > 1 && !edit.replace_all {
+        let line_nums: String = hits
+            .iter()
+            .map(|h| (h + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "第 {} 处 old_text 在 {} 中匹配了 {} 处（第 {} 行），请多带 1-2 行上下文，或传 replace_all: true",
+            idx + 1,
+            doc.rel,
+            hits.len(),
+            line_nums
+        ));
+    }
+
+    // Splice back-to-front so earlier hit positions stay valid.
+    for &pos in hits.iter().rev() {
+        let matched_orig = doc.lines[pos..pos + old_lines.len()].to_vec();
+        let final_new = if used_fuzzy {
+            reindent_replacement(&matched_orig, &old_lines, &new_lines)
+        } else {
+            new_lines.clone()
+        };
+        doc.hunks.push(DiffHunk {
+            start_line: pos + 1,
+            removed: matched_orig,
+            added: final_new.clone(),
+        });
+        doc.lines.splice(pos..pos + old_lines.len(), final_new);
+        doc.norm_lines = None;
+        doc.applied += 1;
+    }
+    Ok(())
 }
 
 /// Phase 2 (atomic disk commit): snapshots each planned file into `UndoStack`, writes via
@@ -776,32 +905,28 @@ pub fn write_file_tool(
     undo_stack: &mut UndoStack,
     read_stamps: &mut HashMap<PathBuf, Option<SystemTime>>,
 ) -> Result<EditOutput, String> {
-    let rel = args
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if rel.is_empty() {
+    let args: WriteFileArgs = serde_json::from_value(args.clone()).unwrap_or_default();
+    let Some(rel) = args.path else {
         return Err("缺少 path 参数".to_string());
-    }
+    };
     let abs = cwd.join(&rel);
 
-    if args.get("delete").and_then(Value::as_bool) == Some(true) {
+    if args.delete {
         if !abs.exists() {
             return Ok(EditOutput {
                 text: format!("文件本就不存在：{}", rel),
                 diffs: Vec::new(),
             });
         }
-        let old_lines: Vec<String> = fs::read_to_string(&abs)
-            .unwrap_or_default()
+        // Read once: the diff preview shows the first 12 lines, the count covers the whole file.
+        let raw = fs::read_to_string(&abs).unwrap_or_default();
+        let old_lines: Vec<String> = raw
             .replace("\r\n", "\n")
             .split('\n')
             .take(12)
             .map(ToString::to_string)
             .collect();
-        let old_count = fs::read_to_string(&abs).map(|s| s.lines().count()).unwrap_or(0);
+        let old_count = raw.lines().count();
         undo_stack.snapshot(&abs);
         fs::remove_file(&abs).map_err(|e| format!("删除 {} 失败：{}", rel, e))?;
         return Ok(EditOutput {
@@ -817,7 +942,7 @@ pub fn write_file_tool(
         });
     }
 
-    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    let content = args.content;
     let existed = abs.exists();
     let old_count = if existed {
         fs::read_to_string(&abs).map(|s| s.lines().count()).unwrap_or(0)
@@ -838,7 +963,7 @@ pub fn write_file_tool(
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{}", e))?;
     }
-    if let Err(e) = write_text_file(&abs, content) {
+    if let Err(e) = write_text_file(&abs, &content) {
         undo_stack.restore_in_turn(&abs);
         return Err(format!("写入 {} 失败（已回滚原文件）：{}", rel, e));
     }
@@ -983,6 +1108,61 @@ mod tests {
         });
         let plan = plan_edits(&exact_args, &dir, &stamps).expect("exact match should pass");
         assert!(plan[0].notes.iter().any(|n| n.contains("外部改动")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reindent_with_full_width_space_indent_never_slices_inside_a_char() {
+        // `\u{3000}` is 3 bytes: removing a 4-byte indent delta must snap back to a char boundary.
+        assert_eq!(floor_char_boundary("\u{3000}\u{3000}x", 4), 3);
+        assert_eq!(floor_char_boundary("  abc", 1), 1);
+        assert_eq!(floor_char_boundary("abc", 9), 3);
+
+        let dir = std::env::temp_dir().join(format!("mcx-fw-reindent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f.rs");
+        // File line has no indentation; the model's old_text carries a 4-space indent
+        // (delta = -4), and the replacement carries full-width-space indentation.
+        fs::write(&file, "fn main() {\nlet x = 1;\n}\n").unwrap();
+
+        let args = json!({
+            "path": "f.rs",
+            "old_text": "    let x = 1;",
+            "new_text": "\u{3000}\u{3000}let x = 2;"
+        });
+        let stamps = HashMap::new();
+        let plan = plan_edits(&args, &dir, &stamps).expect("full-width indentation must not panic");
+        assert_eq!(plan[0].applied, 1);
+        // One 3-byte full-width space fits inside the 4-byte budget; the second must stay intact.
+        assert_eq!(plan[0].output, "fn main() {\n\u{3000}let x = 2;\n}\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_edit_args_treat_wrongly_typed_fields_as_absent() {
+        let dir = std::env::temp_dir().join(format!("mcx-typed-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "one\none\n").unwrap();
+        let stamps = HashMap::new();
+
+        // `replace_all: "yes"` is not a bool -> behaves like `false`, so two hits still error out.
+        let args = json!({
+            "path": "a.txt",
+            "old_text": "one",
+            "new_text": "two",
+            "replace_all": "yes"
+        });
+        let err = plan_edits(&args, &dir, &stamps).unwrap_err();
+        assert!(err.contains("匹配了 2 处"), "{err}");
+
+        // A non-string `path` behaves like a missing path instead of failing deserialization.
+        let bad_path = json!({ "path": 123, "old_text": "one", "new_text": "two" });
+        let err = plan_edits(&bad_path, &dir, &stamps).unwrap_err();
+        assert!(err.contains("缺少 path 参数"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
