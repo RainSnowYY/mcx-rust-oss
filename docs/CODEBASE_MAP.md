@@ -1,6 +1,6 @@
 # MCX-Rust Codebase Map (`mcx-rust-oss`)
 
-> **Snapshot**: `2026-12-18` (**MCX v3.6.0**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, `?1002h` no-Shift drag-select & auto-copy, `shaper.rs` output shaping, `trace.rs` JSONL trace, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.08 MiB` Release, 183 tests)
+> **Snapshot**: `2026-12-18` (**MCX v3.6.0**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, `?1002h` no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.08 MiB` Release, 183 tests)
 > **Usage**: Read this map FIRST instead of scanning all 24k+ lines. Always `view_file` target lines before patching, check **§2 Coupling Chains**, and **after any feature/tool/prompt update, verify & sync `prompt.rs`, `tools/mod.rs`, `README*`, `AGENTS.md`, and this map** (keep map <= 18 KB).
 
 ## 1. Architecture & Hard Rules
@@ -13,7 +13,7 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 ```
 
 - **C4 (Platform Isolation)**: ZERO `#[cfg(windows)]` outside `crates/mcx-win/`. `mcx-core`/`mcx-gw` have zero `mcx-tui`/`mcx-win` deps (`cargo test` passes identically on Linux/Windows).
-- **C7 (Schema Parity)**: `mcx.json`, `~/.mcx/sessions/*.json`, `~/.mcx/state.json`, and tool schemas keep legacy field names verbatim (old `minicodex.json` / `~/.minicodex*` paths remain read fallbacks).
+- **C7 (Schema Parity)**: `mcx.json`, `~/.mcx/sessions/*.json` & `~/.mcx/state.json` keep legacy field names verbatim (old `minicodex*` paths remain read fallbacks).
 - **KV-Cache Append-Only**: Never mutate prior turns; prepend job notices only to the new user message; fold old tool outputs in one batch only above high-water mark.
 - **Zero Heavy Deps**: No `syntect`/`tree-sitter`/`pulldown-cmark`/`dirs`; `regex` (`std`,`perf`,`unicode-case`,`unicode-perl`) and `clap` (`std`,`derive`,`help`,`usage`) stay trimmed in root `Cargo.toml`.
 
@@ -79,8 +79,8 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 - `tools/fs_tools.rs` (~790L): `glob_to_regex`, `read_file_tool`, `read_many_files_tool`, `list_files_tool`, `search_files_tool` (`rg --no-config`, >200 match per-file banner + round-robin sampling, `files_only: true`), `load_image_data_url`, `extract_prompt_image_paths`, `view_image_tool`.
 - `tools/shell.rs` (561L): `clean_shell_text`, `is_dangerous_command`, `writes_to_disk`, `resolve_shell_cd`, `collect_shell_snapshot_targets`, `run_shell`, `run_shell_with_yield`.
 - `tools/web.rs` (~230L): `web_fetch_tool` (browser headers, 2 cancel-aware retries, newline-preserving `strip_html` + entity decode, keyless DuckDuckGo/Bing HTML search via `query`).
-- `tools/shaper.rs` (~370L): `clean_shell_text`, `is_error_line`, `ShapedOutput` (head+error-excerpt+tail shaping + spillover log).
-- `trace.rs` (~120L): `enabled`, `record_gateway`, `ToolTrace`, `record_tool` — optional `MCXR_TRACE_PATH` JSONL trace (off by default).
+- `tools/shaper.rs` (~370L): `clean_shell_text`, `is_error_line`, `ShapedOutput` (head+error+tail shaping, spillover log).
+- `trace.rs` (~120L): `enabled`, `record_gateway`, `ToolTrace`, `record_tool` — optional `MCXR_TRACE_PATH` JSONL trace.
 
 ### `crates/mcx-tui/` (~7.5kL)
 - `lib.rs` (118L): `enter_raw_mode`, `leave_raw_mode`, `restore_terminal` (lock-free panic safe), `set_taskbar_progress`, `lock_unpoison`, `drain_input`, `set_mouse_wheel`, `terminal_size`, re-exports `StreamPump`.
