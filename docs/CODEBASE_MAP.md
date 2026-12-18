@@ -1,6 +1,6 @@
 # MCX-Rust Codebase Map (`mcx-rust-oss`)
 
-> **Snapshot**: `2026-12-18` (**MCX v3.6.0**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, `?1002h` no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.08 MiB` Release, 183 tests)
+> **Snapshot**: `2026-12-18` (**MCX v3.6.0**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.08 MiB` Release, 183 tests)
 > **Usage**: Read this map FIRST instead of scanning all 24k+ lines. Always `view_file` target lines before patching, check **§2 Coupling Chains**, and **after any feature/tool/prompt update, verify & sync `prompt.rs`, `tools/mod.rs`, `README*`, `AGENTS.md`, and this map** (keep map <= 18 KB).
 
 ## 1. Architecture & Hard Rules
