@@ -1,5 +1,5 @@
 //! Empty-screen `MX` ①→②→③ splash animation using the exact `200×200` vector geometry
-//! from `docs/mcx_splash_preview.html`, with dual-track Unicode half-block (`▀▄█`) + Sixel support.
+//! from the launch-preview artwork, with dual-track Unicode half-block (`▀▄█`) + Sixel support.
 //!
 //! Lifecycle:
 //! - Only shown when session has 0 messages (never on `--resume` or non-TTY pipe mode).
@@ -15,7 +15,7 @@ use crossterm::event::KeyEventKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Exact `X` polygon vertices in 200×200 virtual space (from `docs/mcx_splash_preview.html`).
+/// Exact `X` polygon vertices in 200×200 virtual space (launch-preview artwork).
 const X_POLY: [(f32, f32); 12] = [
     (57.0, 10.0),
     (100.0, 24.0),
@@ -31,7 +31,7 @@ const X_POLY: [(f32, f32); 12] = [
     (121.0, 99.0),
 ];
 
-/// Exact `M` polygon vertices in 200×200 virtual space (from `docs/mcx_splash_preview.html`).
+/// Exact `M` polygon vertices in 200×200 virtual space (launch-preview artwork).
 const M_POLY: [(f32, f32); 11] = [
     (10.0, 48.0),
     (33.0, 48.0),

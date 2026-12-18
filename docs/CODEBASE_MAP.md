@@ -13,7 +13,7 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 ```
 
 - **C4 (Platform Isolation)**: ZERO `#[cfg(windows)]` outside `crates/mcx-win/`. `mcx-core`/`mcx-gw` have zero `mcx-tui`/`mcx-win` deps (`cargo test` passes identically on Linux/Windows).
-- **C7 (JS Schema Parity)**: `minicodex.json`, `~/.minicodex-sessions/*.json`, `~/.minicodex-state.json`, and tool schemas preserve JS `minicodex.mjs` field names verbatim.
+- **C7 (Schema Parity)**: `mcx.json`, `~/.mcx/sessions/*.json`, `~/.mcx/state.json`, and tool schemas keep legacy field names verbatim (old `minicodex.json` / `~/.minicodex*` paths remain read fallbacks).
 - **KV-Cache Append-Only**: Never mutate prior turns; prepend job notices only to the new user message; fold old tool outputs in one batch only above high-water mark.
 - **Zero Heavy Deps**: No `syntect`/`tree-sitter`/`pulldown-cmark`/`dirs`; `regex` (`std`,`perf`,`unicode-case`,`unicode-perl`) and `clap` (`std`,`derive`,`help`,`usage`) stay trimmed in root `Cargo.toml`.
 
