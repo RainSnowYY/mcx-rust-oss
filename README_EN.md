@@ -12,9 +12,9 @@
 
 **Mcx-Rust** (`mcx` / `mcxr`) is a minimalist CLI coding agent built in pure Rust. It compiles down to a **~3 MB standalone binary** with zero runtime dependencies (no Node.js, no Python, no external DLLs). Drop it onto a USB drive, launch it anywhere, and connect it to any OpenAI-compatible Chat Completions or Responses API gateway (DeepSeek, GLM, Qwen, Kimi, Claude, GPT, etc.).
 
-> Current version **v3.6.1** — grab `mcx-windows-x86_64.exe` from [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) and run it without building.
+> Current version **v3.7.0** — grab `mcx-windows-x86_64.exe` from [Releases](https://github.com/RainSnowYY/mcx-rust-oss/releases/latest) and run it without building.
 
-<!-- TODO(screenshot): add a real TUI screenshot / GIF here once captured from an interactive terminal session, e.g. docs/assets/tui.png -->
+![Mcx-Rust TUI screenshot](docs/assets/tui.png)
 
 ### Architecture at a glance
 
@@ -22,7 +22,7 @@
 flowchart LR
     CLI["mcx-cli<br/>entry · TTY/pipe routing · wizard · serve.rs"]
     TUI["mcx-tui<br/>differential viewport · Markdown · input bus · modals"]
-    CORE["mcx-core<br/>agent loop · 14 tools · approvals · undo · subagent"]
+    CORE["mcx-core<br/>agent loop · 15 tools · approvals · undo · subagent"]
     GW["mcx-gw<br/>HTTP pool · SSE · chat/completions + responses"]
     WIN["mcx-win<br/>sole platform layer: Win32 CUA · hotkeys · clipboard"]
     AND["mcx-android-ffi + android/<br/>JNI bridge · Kotlin dual-mode app"]
@@ -43,14 +43,14 @@ flowchart LR
 - **Tiny Single Binary**: 5 focused desktop crates (plus optional Android JNI bridge), zero C/C++ build-time dependencies, built with `opt-level = "z"`, `lto = "fat"`, and `strip = true` (~3 MB desktop release executable).
 - **Dual-Protocol Gateway**: Supports streaming SSE for both `/chat/completions` and `/responses`, native `reasoning_content` passthrough, graceful parameter fallback for diverse proxy gateways, and live `Usage` / `cached_tokens` hit-rate reporting.
 - **KV-Cache Friendly Context Management**: Keeps conversation history append-only during normal turns so prefixes stay hot; folds old tool outputs in a single batch once crossing threshold instead of mutating history every step.
-- **14 Focused Atomic Tools (13 built-in + opt-in Computer Use)**:
-  - Read & search: `read_file`, `read_many_files`, `list_files`, `search_files` (`rg` content search + `files_only: true` fast filename lookup, pure-Rust fallback)
+- **15 Focused Atomic Tools (14 built-in + opt-in Computer Use)**:
+  - Read & search: `read_file`, `read_many_files`, `list_files`, `search_files` (`rg` content search + `files_only: true` fast filename lookup, pure-Rust fallback), `code_outline` (pure-`std` zero-dependency structural skeleton for Rust / Python / JS / TS / Go files or directories, honoring `.gitignore` with a `max_chars` budget)
   - Atomic edits & history: `edit_file` (multi-file atomic apply + indentation-tolerant matching + precise line diagnostics), `write_file`, `undo_history` (`list` / `diff` / `restore` over undo snapshots; `restore` always requires confirmation even in YOLO mode)
   - Vision & web: `view_image` (paths, screen capture, and clipboard images), `web_fetch` (page fetch plus **keyless** DuckDuckGo / Bing search via `query`)
   - Execution & interaction: `shell` (Windows PowerShell default or `shell: "bash"` for Git Bash heredoc/multi-line scripts; non-blocking 90s auto-background adoption + completion notices; error-aware output shaping with ANSI cleanup, error excerpts, head/tail truncation and a spillover log), `update_plan`, `ask_user` (in-turn choice/free-text prompt)
-  - Parallel read-only exploration: `subagent` (5 read-only tools, semaphore-capped parallel fan-out with strict `tool_call_id` writeback order)
+  - Parallel read-only exploration: `subagent` (6 read-only tools, semaphore-capped parallel fan-out with strict `tool_call_id` writeback order)
   - Native desktop control (opt-in): `computer` (Win32 GDI+ capture, normalized DPI coordinates, stealth clipboard paste, host self-protection, process denylist via `/computer`)
-- **Custom Differential TUI**: Alt-screen line-diff renderer with 60fps coalescing and 10-second full self-healing redraws; Clear Frost Markdown headings rendered without literal `#`, streaming tables, `@` file completion, `/` filter pickers, mid-turn steering, Shift-free cross-screen mouse drag-select with copy-on-release, `Ctrl+X` / global `Ctrl+Shift+X` single-tool emergency stop, and `Ctrl+C` turn abort.
+- **Custom Differential TUI**: Alt-screen line-diff renderer with 60fps coalescing and 10-second full self-healing redraws; Clear Frost Markdown headings rendered without literal `#`, streaming tables, `@` file completion, `/` filter pickers, mid-turn steering, Shift-free cross-screen mouse drag-select with copy-on-release, `Ctrl+X` / global `Ctrl+Shift+X` single-tool emergency stop, and `Ctrl+C` turn abort. The composer supports mouse-click caret placement (CJK / Emoji double-width and soft-wrap aware) plus selection editing (`Shift+arrows/Home/End`, `Ctrl+A`, type-to-replace, delete-selection), and `/doctor` runs a read-only self-check over workspace instructions, config fallback, gateway latency, tools and context headroom.
 - **Strict Platform Isolation**: Every `#[cfg(windows)]` block is confined to `mcx-win`. On Windows Terminal, it enables OSC 9;4 taskbar progress indicators, OSC 8 clickable file paths, TrueColor shimmer, and sub-millisecond Win32 clipboard access—degrading cleanly on legacy consoles.
 
 ### What's new in v3.5 → v3.6
@@ -63,12 +63,19 @@ flowchart LR
 - **Strict workspace lints**: `[workspace.lints]` denies `unwrap_used`, `undocumented_unsafe_blocks`, `let_underscore_future`, and `perf` — `cargo clippy --workspace --all-targets -- -D warnings` is clean
 - **Optional tracing**: set `MCXR_TRACE_PATH` to emit a JSONL call trace (off by default)
 
+### What's new in v3.6 → v3.7
+
+- **`code_outline` tool**: pure-`std`, zero-dependency structural skeleton for Rust / Python / JS / TS / Go files or directories (honors `.gitignore`, skips `target`/`.git`, `max_chars` budget); wired into parallel read-only batches and the `subagent` whitelist (15 tools total)
+- **`/doctor` and `mcx --doctor`**: read-only diagnostics for workspace instructions, config hit/fallback, cancellable short-timeout gateway reachability, shell / `rg` availability, computer mode, and context headroom — rendered as a Clear Frost checklist
+- **Composer mouse caret & selection**: click to place the caret (CJK / Emoji double-width, soft-wrap, horizontal scroll aware); `Shift+arrows/Home/End` and `Ctrl+A` selections; delete or replace selected text directly
+- **Polish**: `shaper.rs` spillover log hints now use forward-slash paths; `fs_tools` reuses `resolve_ripgrep`; `/doctor` probes are cancellable and never freeze the TUI
+
 ## Philosophy & Non-Goals
 
 Mcx-Rust follows a strict restraint rule: *"if 10 lines work, never write 50."* The following are intentional non-goals:
 
 - **Lightweight 3-tier approval (no heavy sandbox)**: L0 read-only auto-pass, L1 session-allowable edits, L2 shell/external confirmation with instant `/mode ask|yolo` switching, `UndoStack` / `undo_history`, and `Ctrl+X` stop.
-- **No MCP, plugin runtime, vector DB, or complex multi-agent orchestration**: Keeps the tool surface tight at 14 predictable atomic tools.
+- **No MCP, plugin runtime, vector DB, or complex multi-agent orchestration**: Keeps the tool surface tight at 15 predictable atomic tools.
 - **No heavy TUI framework or C/C++ `-sys` build chains**: Preserves fast builds and single-file portability.
 
 ## Quick Start
@@ -119,6 +126,7 @@ echo "Summarize this repository structure" | ./mcx
 
 - `/help` or `?` — Show commands and shortcuts
 - `/status` — Inspect model, context usage, token stats, and cache hit rate
+- `/doctor` — Read-only self-check: workspace instructions, config fallback, gateway latency, shell/`rg`, context headroom
 - `/model [name]` — Filter and switch models
 - `/effort [level]` — Adjust reasoning effort
 - `/mode [ask|yolo]` — Switch approval mode (`Ask` / `YOLO`)
@@ -138,7 +146,7 @@ echo "Summarize this repository structure" | ./mcx
 ```text
 crates/
 ├── mcx-gw/          # HTTP pool, SSE parser, dual-protocol gateway client, usage tracking
-├── mcx-core/        # Agent loop, 14 tools, approvals, subagent, jobs, undo, protocol.rs
+├── mcx-core/        # Agent loop, 15 tools, approvals, subagent, jobs, undo, protocol.rs
 ├── mcx-tui/         # Alt-screen differential viewport, streaming Markdown, composer, input bus
 ├── mcx-win/         # Sole platform crate isolating all #[cfg(windows)] and Win32 CUA/hotkeys
 ├── mcx-cli/         # CLI entrypoint, TTY/pipe routing, setup wizard, remote server (serve.rs)

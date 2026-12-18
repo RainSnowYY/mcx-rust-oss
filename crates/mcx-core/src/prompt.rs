@@ -337,7 +337,7 @@ pub fn build_system_prompt(
         String::new(),
         "# Rules".to_string(),
         "- Batch independent read-only calls in parallel in a single turn instead of fetching one-by-one.".to_string(),
-        "- Prefer dedicated read/list/search tools over `shell`; read targeted line ranges on large files.".to_string(),
+        "- Prefer dedicated read/list/search/outline tools over `shell`; use `code_outline` to map unfamiliar files or directories before targeted `read_file` ranges.".to_string(),
         "- Act directly on quick 1–2 file lookups or edits without calling `update_plan` or spawning `subagent`; reserve `subagent` for broad multi-area exploration.".to_string(),
         format!("- Shell: {}", shell_desc),
     ];

@@ -1,8 +1,9 @@
-//! Built-in tool schemas (13 core + optional `computer`) and unified dispatcher.
+//! Built-in tool schemas (14 core + optional `computer`) and unified dispatcher.
 
 pub mod computer;
 pub mod edit;
 pub mod fs_tools;
+pub mod outline;
 pub mod shaper;
 pub mod shell;
 pub mod web;
@@ -24,13 +25,14 @@ use std::time::SystemTime;
 use tokio::sync::watch;
 use web::web_fetch_tool;
 
-/// Single source of truth for all 13 built-in tools: parsing, parallel safety,
+/// Single source of truth for all 14 built-in tools: parsing, parallel safety,
 /// and subagent read-only allowlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolName {
     EditFile,
     WriteFile,
     SearchFiles,
+    CodeOutline,
     ReadFile,
     ReadManyFiles,
     ListFiles,
@@ -49,6 +51,7 @@ impl ToolName {
         Self::EditFile,
         Self::WriteFile,
         Self::SearchFiles,
+        Self::CodeOutline,
         Self::ReadFile,
         Self::ReadManyFiles,
         Self::ListFiles,
@@ -67,6 +70,7 @@ impl ToolName {
             "edit_file" => Some(Self::EditFile),
             "write_file" => Some(Self::WriteFile),
             "search_files" => Some(Self::SearchFiles),
+            "code_outline" => Some(Self::CodeOutline),
             "read_file" => Some(Self::ReadFile),
             "read_many_files" => Some(Self::ReadManyFiles),
             "list_files" => Some(Self::ListFiles),
@@ -87,6 +91,7 @@ impl ToolName {
             Self::EditFile => "edit_file",
             Self::WriteFile => "write_file",
             Self::SearchFiles => "search_files",
+            Self::CodeOutline => "code_outline",
             Self::ReadFile => "read_file",
             Self::ReadManyFiles => "read_many_files",
             Self::ListFiles => "list_files",
@@ -107,6 +112,7 @@ impl ToolName {
             Self::ReadFile
                 | Self::ReadManyFiles
                 | Self::SearchFiles
+                | Self::CodeOutline
                 | Self::ListFiles
                 | Self::ViewImage
                 | Self::WebFetch
@@ -121,6 +127,7 @@ impl ToolName {
                 | Self::ReadManyFiles
                 | Self::ListFiles
                 | Self::SearchFiles
+                | Self::CodeOutline
                 | Self::WebFetch
         )
     }
@@ -351,6 +358,18 @@ pub trait PlatformHooks: Send + Sync {
         0
     }
     fn ensure_global_cancel_hotkey(&self) {}
+    /// Return `(default_shell_label, bash_available)` for `/doctor` diagnostics.
+    fn shell_probe(&self) -> (String, bool) {
+        let bash_ok = std::process::Command::new("bash")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        ("/bin/sh".to_string(), bash_ok)
+    }
     fn capture_region(
         &self,
         _rect: Option<(i32, i32, i32, i32)>,
@@ -702,10 +721,26 @@ pub fn tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "code_outline",
+                "description": "Return a compact, line-numbered structural skeleton of top-level definitions (struct/enum/trait/impl/fn/class/def/interface/type/func) for a single source file or directory. Pure read-only, skips target/.git and respects .gitignore. Use before targeted read_file calls in unfamiliar code.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Target file or directory path (default '.')" },
+                        "max_chars": { "type": "integer", "description": "Output character budget (1000-64000, default 12000)" },
+                        "max_depth": { "type": "integer", "description": "Directory scan depth limit (1-10, default 4)" },
+                        "max_files": { "type": "integer", "description": "Maximum source files scanned in directory mode (1-200, default 60)" }
+                    }
+                }
+            }
+        }),
     ]
 }
 
-/// Active tool schemas: returns the 13 core tools, appending `computer` only when `computer_enabled` is true.
+/// Active tool schemas: returns the 14 core tools, appending `computer` only when `computer_enabled` is true.
 pub fn tool_schemas_for(computer_enabled: bool) -> Vec<Value> {
     let mut list = tool_schemas();
     if computer_enabled {
@@ -961,8 +996,8 @@ async fn run_shell_tool(
     res
 }
 
-/// Execute one of the 4 blocking filesystem/search read-only tools (`read_file`,
-/// `read_many_files`, `list_files`, `search_files`). Returns `None` for any other tool.
+/// Execute one of the 5 blocking filesystem/search read-only tools (`read_file`,
+/// `read_many_files`, `list_files`, `search_files`, `code_outline`). Returns `None` for any other tool.
 pub fn execute_readonly_fs_tool(
     tool: ToolName,
     args: &Value,
@@ -972,6 +1007,7 @@ pub fn execute_readonly_fs_tool(
 ) -> Option<ToolResult> {
     let mut res = match tool {
         ToolName::SearchFiles => search_files_tool(args, cwd, exe_dir),
+        ToolName::CodeOutline => outline::code_outline_tool(args, cwd),
         ToolName::ReadFile => match parse_typed_args::<ReadFileArgs>(tool, args) {
             Ok(a) => read_file_tool(&a.path, cwd, a.start_line, a.end_line, read_stamps),
             Err(e) => *e,
@@ -1072,6 +1108,14 @@ pub(crate) fn auto_compact_summary(tool: ToolName, args: &Value, res: &ToolResul
                 brief_line(query, 80),
                 matches,
                 files.len()
+            ))
+        }
+        ToolName::CodeOutline => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            Some(format!(
+                "[code_outline] path={} chars={}",
+                brief_line(path, 80),
+                text.chars().count()
             ))
         }
         ToolName::WebFetch => {
@@ -1209,6 +1253,7 @@ pub async fn execute_tool(
             }
         }
         ToolName::SearchFiles
+        | ToolName::CodeOutline
         | ToolName::ReadFile
         | ToolName::ReadManyFiles
         | ToolName::ListFiles
@@ -1325,7 +1370,7 @@ mod tests {
     #[test]
     fn schemas_contain_all_core_tools_and_optional_computer_tool() {
         let base = tool_schemas();
-        assert_eq!(base.len(), 13);
+        assert_eq!(base.len(), 14);
         let base_names: Vec<&str> = base
             .iter()
             .map(|s| s["function"]["name"].as_str().unwrap())
@@ -1333,6 +1378,10 @@ mod tests {
         assert!(
             !base_names.contains(&"computer"),
             "computer must stay hidden when Off"
+        );
+        assert!(
+            base_names.contains(&"code_outline"),
+            "code_outline must always be available"
         );
         assert!(
             base_names.contains(&"ask_user"),
@@ -1344,7 +1393,7 @@ mod tests {
         );
 
         let all = tool_schemas_for(true);
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 15);
         assert_eq!(ToolName::ALL.len(), all.len());
         let all_names: Vec<&str> = all
             .iter()

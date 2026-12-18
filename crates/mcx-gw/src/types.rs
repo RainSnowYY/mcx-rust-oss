@@ -159,6 +159,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "read_many_files",
     "list_files",
     "search_files",
+    "code_outline",
     "edit_file",
     "write_file",
     "view_image",

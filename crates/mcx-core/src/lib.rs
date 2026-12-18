@@ -6,6 +6,7 @@ pub mod agent;
 pub mod approval;
 pub mod commands;
 pub mod config;
+pub mod doctor;
 pub mod jobs;
 pub mod prompt;
 pub mod protocol;

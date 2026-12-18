@@ -11,8 +11,8 @@
 #
 # 用法：
 #   powershell -File deploy.ps1 -Source <你的路径>\mcx.exe
-#   不带 -Source 时，默认读取 $env:CARGO_TARGET_DIR\release\mcx.exe；
-#   若未设置 CARGO_TARGET_DIR，则回退到 .\target\release\mcx.exe（需先 cargo build --release）
+#   不带 -Source 时，自动在 $env:CARGO_TARGET_DIR（未设则 .\target）下找最新的
+#   release\mcx.exe 或 <host-triple>\release\mcx.exe（需先 cargo build --release）
 
 param(
     [string]$Source = "",
@@ -21,17 +21,31 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 未指定 -Source：兼容 `cargo build --release` 带/不带 `[build] target` 两种落点。
 if (-not $Source) {
-    if ($env:CARGO_TARGET_DIR) {
-        $Source = Join-Path $env:CARGO_TARGET_DIR 'release\mcx.exe'
-    } else {
-        $Source = Join-Path (Get-Location) 'target\release\mcx.exe'
+    $roots = @()
+    if ($env:CARGO_TARGET_DIR) { $roots += $env:CARGO_TARGET_DIR }
+    $roots += (Join-Path (Get-Location) 'target')
+    $hostTriple = $null
+    if (Get-Command rustc -ErrorAction SilentlyContinue) {
+        $hostTriple = (& rustc -vV 2>$null | Select-String '^host:\s*(.+)$' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() } | Select-Object -First 1)
     }
+    $candidates = @()
+    foreach ($r in $roots) {
+        $candidates += (Join-Path $r 'release\mcx.exe')
+        if ($hostTriple) { $candidates += (Join-Path $r "$hostTriple\release\mcx.exe") }
+    }
+    $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ } |
+        ForEach-Object { Get-Item -LiteralPath $_ } |
+        Sort-Object LastWriteTime -Descending)
+    if ($found.Count -gt 0) { $Source = $found[0].FullName }
 }
 
-if (-not (Test-Path -LiteralPath $Source)) {
-    Write-Host "找不到源文件：$Source" -ForegroundColor Red
-    Write-Host "先跑 cargo build --release" -ForegroundColor DarkGray
+if (-not $Source -or -not (Test-Path -LiteralPath $Source)) {
+    if ($Source) { Write-Host "找不到源文件：$Source" -ForegroundColor Red }
+    else { Write-Host "找不到 release\mcx.exe 产物" -ForegroundColor Red }
+    Write-Host "先跑 cargo build --release（带 [build] target 时产物在 <target>\<host-triple>\release\）" -ForegroundColor DarkGray
     exit 1
 }
 

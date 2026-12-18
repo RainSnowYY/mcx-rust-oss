@@ -95,7 +95,7 @@ impl AppState {
             return false;
         }
         match parse_slash(&clean) {
-            Some(SlashCmd::Compact | SlashCmd::Shell(_)) => true,
+            Some(SlashCmd::Compact | SlashCmd::Doctor | SlashCmd::Shell(_)) => true,
             Some(_) => false,
             None => true,
         }
@@ -332,7 +332,7 @@ impl AppState {
     }
 
     pub fn format_help_card(&self) -> String {
-        "\n >_ Commands & Shortcuts\n   /status         模型 / 接口地址 / 目录 / token / undo / 后台任务\n   /diff           查看上一轮快照的文件行级差异（不依赖 git）\n   /jobs [...]     后台任务槽（/jobs | /jobs logs <id> | /jobs stop <id|all>）\n   /cd [dir]       切换工作区（支持直接粘贴或拖入文件夹路径；无参弹选择器）\n   /model [id]     切换模型（无参弹实时筛选选择器）\n   /effort [lvl]   思考档位（off / low / medium / high / max）\n   /mode [m]       审批模式（无参弹窗选择 · /yolo · /ask · Shift+Tab 秒切）\n   /key [sk-...]   查看或设置 API key（写入全局配置）\n   /url [https://] 查看或设置接口地址 Base URL（写入全局配置）\n   /resume [id]    恢复历史会话（无参弹选择器）\n   /compact        压缩当前上下文\n   /skill [name]   查看或加载技能\n   /undo           回滚上一轮文件改动（含 shell 自动快照）\n   /copy           复制上一条助手回复\n   /mouse          切换鼠标滚轮模式\n   /clear          开启新对话\n   /exit           退出\n   !<命令>         直接在本机 shell 执行 shell 命令\n   快捷键          Shift+Tab 切审批模式 · Shift/Alt+Enter 或 Ctrl+J 换行 · Ctrl+V 贴图 · PgUp/PgDn/滚轮 翻页 · Ctrl+X 仅停当前工具 · Esc / Ctrl+C 中止整轮\n"
+        "\n >_ Commands & Shortcuts\n   /status         模型 / 接口地址 / 目录 / token / undo / 后台任务\n   /doctor         只读一键体检（工作区 / 配置回退 / 网关连通性 / shell / rg / 上下文水位）\n   /diff           查看上一轮快照的文件行级差异（不依赖 git）\n   /jobs [...]     后台任务槽（/jobs | /jobs logs <id> | /jobs stop <id|all>）\n   /cd [dir]       切换工作区（支持直接粘贴或拖入文件夹路径；无参弹选择器）\n   /model [id]     切换模型（无参弹实时筛选选择器）\n   /effort [lvl]   思考档位（off / low / medium / high / max）\n   /mode [m]       审批模式（无参弹窗选择 · /yolo · /ask · Shift+Tab 秒切）\n   /key [sk-...]   查看或设置 API key（写入全局配置）\n   /url [https://] 查看或设置接口地址 Base URL（写入全局配置）\n   /resume [id]    恢复历史会话（无参弹选择器）\n   /compact        压缩当前上下文\n   /skill [name]   查看或加载技能\n   /undo           回滚上一轮文件改动（含 shell 自动快照）\n   /copy           复制上一条助手回复\n   /mouse          切换鼠标滚轮模式\n   /clear          开启新对话\n   /exit           退出\n   !<命令>         直接在本机 shell 执行 shell 命令\n   快捷键          Shift+Tab 切审批模式 · Shift/Alt+Enter 或 Ctrl+J 换行 · Ctrl+V 贴图 · PgUp/PgDn/滚轮 翻页 · Ctrl+X 仅停当前工具 · Esc / Ctrl+C 中止整轮\n"
             .to_string()
     }
 

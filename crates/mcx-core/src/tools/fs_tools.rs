@@ -85,7 +85,7 @@ pub fn glob_to_regex(glob: &str) -> Result<regex::Regex, String> {
     RegexBuilder::new(&pat).build().map_err(|e| e.to_string())
 }
 
-fn resolve_ripgrep(exe_dir: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_ripgrep(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let names = ["rg.exe", "rg"];
     if let Some(dir) = exe_dir {
         for n in names {

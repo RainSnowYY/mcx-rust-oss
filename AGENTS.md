@@ -7,7 +7,7 @@
 | Path | Role | Scope Rule |
 | :--- | :--- | :--- |
 | `crates/mcx-gw/` | OpenAI-compatible HTTP/SSE gateway client & message types | Shared by PC & Android |
-| `crates/mcx-core/` | Single source of truth: agent loop, 14 tools (13 built-in + opt-in `computer`), sessions, approvals, `protocol.rs` (`McxEvent`) | Shared by PC & Android |
+| `crates/mcx-core/` | Single source of truth: agent loop, 15 tools (14 built-in + opt-in `computer`), sessions, approvals, `protocol.rs` (`McxEvent`) | Shared by PC & Android |
 | `crates/mcx-tui/` | Desktop terminal UI (alt-screen viewport, composer, splash, diff, cancel guard) | Desktop only |
 | `crates/mcx-win/` | Windows-specific Computer Use & global hotkey (`Ctrl+Shift+X`) | **ONLY** place allowed to use `#[cfg(windows)]` |
 | `crates/mcx-cli/` | Desktop entry (`main.rs`), setup wizard, and remote server (`serve.rs` HTTP + SSE) | Desktop only |

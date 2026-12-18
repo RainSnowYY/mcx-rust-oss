@@ -137,6 +137,7 @@ impl ApprovalGate {
             | ToolName::ReadManyFiles
             | ToolName::ListFiles
             | ToolName::SearchFiles
+            | ToolName::CodeOutline
             | ToolName::ViewImage
             | ToolName::WebFetch
             | ToolName::Subagent

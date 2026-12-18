@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn right_alignment_is_honoured() {
         let out = render(&["| a | b |", "| --- | ---: |", "| x | 42 |"], 60);
-        let row = out.iter().find(|l| l.contains("42")).unwrap();
+        let row = out.iter().find(|l| visible(l).contains("42")).unwrap();
         let v = visible(row);
         assert!(v.ends_with('│'), "row keeps its right border: {:?}", v);
         assert!(

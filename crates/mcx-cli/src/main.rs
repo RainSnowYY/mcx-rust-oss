@@ -89,6 +89,10 @@ struct Cli {
     #[arg(long = "test-config")]
     test_config: bool,
 
+    /// Run read-only environment, config, gateway, shell, and ripgrep diagnostics and exit
+    #[arg(long = "doctor")]
+    doctor: bool,
+
     /// Force-launch the interactive configuration wizard
     #[arg(long = "setup")]
     setup: bool,
@@ -230,8 +234,8 @@ async fn main() -> ExitCode {
         computer_mode: cli.computer.clone(),
     };
 
-    // Non-interactive config management flags (`--save-config`, `--show-config`, `--test-config`)
-    if cli.save_config || cli.show_config || cli.test_config {
+    // Non-interactive config management flags (`--save-config`, `--show-config`, `--test-config`, `--doctor`)
+    if cli.save_config || cli.show_config || cli.test_config || cli.doctor {
         let diag_cwd = cli
             .cwd
             .clone()
@@ -259,6 +263,29 @@ async fn main() -> ExitCode {
 
         if cli.show_config || cli.save_config {
             print_config_summary(&cfg, &diag_cwd, exe_dir.as_deref(), home_dir.as_deref());
+        }
+
+        if cli.doctor {
+            let platform = HostPlatform;
+            let report = mcx_core::doctor::run_doctor(
+                mcx_core::doctor::DoctorInput {
+                    cfg: &cfg,
+                    cwd: &diag_cwd,
+                    exe_dir: exe_dir.as_deref(),
+                    home_dir: home_dir.as_deref(),
+                    platform: &platform,
+                    session: None,
+                    probe_gateway: true,
+                },
+                None,
+            )
+            .await;
+            print!("{}", report.format_card());
+            return if report.has_failures() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
 
         if cli.test_config {

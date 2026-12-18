@@ -186,6 +186,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "View or set API Base URL (saved to global config)",
     ),
     ("/undo", "", "Roll back last turn file changes"),
+    (
+        "/doctor",
+        "",
+        "Run read-only environment & gateway health diagnostics",
+    ),
     ("/diff", "", "Show line diff of last snapshotted turn"),
     (
         "/jobs",
@@ -326,14 +331,13 @@ impl Buf {
     }
 
     /// Map a 0-based terminal `(input_row_offset, screen_col)` inside the composer input area
-    /// to the exact `self.chars` index (supporting CJK double-width glyphs, folded chips,
+    /// to the exact `self.chars` index (supporting CJK/Emoji double-width glyphs, folded chips,
     /// multiline scrolling, and single-line horizontal scrolling).
     pub fn hit_test_input(&self, width: usize, input_row_offset: usize, screen_col: usize) -> usize {
         if self.chars.is_empty() {
             return 0;
         }
-        let w = width.max(30) - 2;
-        let max_input_w = w.saturating_sub(5).max(10);
+        let max_input_w = composer_input_width(width);
 
         let mut raw_lines: Vec<(Vec<(char, usize)>, usize)> = Vec::new();
         let mut cur_line: (Vec<(char, usize)>, usize) = (Vec::new(), 0);
@@ -405,7 +409,7 @@ impl Buf {
                 break;
             }
             if target_col < used_w + ch_w {
-                let after = target_col > used_w;
+                let after = target_col >= used_w + ch_w.div_ceil(2);
                 return if after {
                     (char_idx + 1).min(self.chars.len())
                 } else {
@@ -760,6 +764,11 @@ fn spaces(n: usize) -> String {
     " ".repeat(n)
 }
 
+fn composer_input_width(width: usize) -> usize {
+    let w = width.max(30) - 2;
+    w.saturating_sub(4).max(16)
+}
+
 /// Build the composer block. Returns `(rows, caret_row_index_in_rows, caret_col_1based)`.
 pub fn build_bottom(
     info: &BottomInfo,
@@ -772,7 +781,7 @@ pub fn build_bottom(
     let empty_bar = format!(" {}{}{}", bar_bg(), spaces(w), RESET);
 
     // ── input rows ──
-    let max_input_w = w.saturating_sub(4).max(16);
+    let max_input_w = composer_input_width(width);
     let q_suffix = if info.busy && info.queued > 0 {
         format!("  [{} queued]", info.queued)
     } else {
@@ -1420,7 +1429,7 @@ pub fn read_line(
                         popup_idx = 0;
                         paint(&buf, popup_idx);
                     }
-                    (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    (KeyCode::Char('a' | 'A'), m) if m.contains(KeyModifiers::CONTROL) => {
                         buf.select_all();
                         paint(&buf, popup_idx);
                     }
@@ -1821,5 +1830,21 @@ mod tests {
         assert_eq!(buf.selected_text().as_deref(), Some("好ab\n世界"));
         buf.backspace();
         assert_eq!(buf.text(), "你cd");
+    }
+
+    #[test]
+    fn hit_test_input_matches_double_width_midpoint_and_narrow_width() {
+        let mut buf = Buf::new();
+        buf.set("中文a");
+        // Left half of '中' (col 4) -> 0; right half (col 5) -> 1
+        assert_eq!(buf.hit_test_input(30, 0, 4), 0);
+        assert_eq!(buf.hit_test_input(30, 0, 5), 1);
+        // '文' occupies col 6..=7
+        assert_eq!(buf.hit_test_input(30, 0, 6), 1);
+        assert_eq!(buf.hit_test_input(30, 0, 7), 2);
+        // 'a' occupies col 8
+        assert_eq!(buf.hit_test_input(30, 0, 8), 2);
+        assert_eq!(buf.hit_test_input(30, 0, 9), 3);
+        assert_eq!(composer_input_width(30), 24);
     }
 }

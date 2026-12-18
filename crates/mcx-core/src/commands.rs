@@ -164,6 +164,29 @@ impl AppState {
                 sink.on_notice(&self.format_status_card());
                 LineAction::Handled
             }
+            SlashCmd::Doctor => {
+                let report = crate::doctor::run_doctor(
+                    crate::doctor::DoctorInput {
+                        cfg: &self.cfg,
+                        cwd: &self.cwd,
+                        exe_dir: self.exe_dir.as_deref(),
+                        home_dir: self.home_dir.as_deref(),
+                        platform,
+                        session: Some(crate::doctor::SessionSnapshot {
+                            messages: &self.messages,
+                            last_usage: self.last_usage.as_ref(),
+                            loaded_guides: &self.loaded_guides,
+                            undo_depth: self.undo_stack.depth(),
+                            running_jobs: self.jobs.running_count(),
+                        }),
+                        probe_gateway: true,
+                    },
+                    cancel,
+                )
+                .await;
+                sink.on_notice(&report.format_card());
+                LineAction::Handled
+            }
             SlashCmd::Diff => {
                 sink.on_notice(&self.undo_stack.format_last_diff(&self.cwd));
                 LineAction::Handled

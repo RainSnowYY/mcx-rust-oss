@@ -192,8 +192,8 @@ pub fn shape_output(
     let probe_tail_chars = ERR_TAIL_CHARS.min(max_chars / 2);
     let probe_head: String = cleaned.chars().take(probe_head_chars).collect();
     let probe_tail = take_tail_chars(&cleaned, probe_tail_chars);
-    let probe_head_lines = probe_head.matches('\n').count() + 1;
-    let probe_tail_lines = probe_tail.matches('\n').count() + 1;
+    let probe_head_lines = probe_head.lines().count();
+    let probe_tail_lines = probe_tail.lines().count();
     let mid_start = probe_head_lines.min(lines.len());
     let mid_end = lines.len().saturating_sub(probe_tail_lines).max(mid_start);
 
@@ -214,8 +214,8 @@ pub fn shape_output(
         let tail_keep = PLAIN_TAIL_CHARS.min(max_chars.saturating_sub(head_keep));
         let h: String = cleaned.chars().take(head_keep).collect();
         let t = take_tail_chars(&cleaned, tail_keep);
-        let hl = h.matches('\n').count() + 1;
-        let tl = t.matches('\n').count() + 1;
+        let hl = h.lines().count();
+        let tl = t.lines().count();
         let os = (hl + 1).min(total_lines);
         let oe = total_lines.saturating_sub(tl).max(os);
         let omitted = total_chars.saturating_sub(head_keep + tail_keep);
@@ -247,12 +247,9 @@ pub fn shape_output(
     let spill_note = match &spillover_path {
         Some(p) => {
             let chunk_end = (omit_start + 199).min(omit_end);
+            let hint_path = p.to_string_lossy().replace('\\', "/");
             format!(
-                "\n... [truncated {omitted_chars} chars (lines {omit_start}-{omit_end} of {total_lines}{err_tag}); full output saved to `{}` - continue with `read_file(path=\"{}\", start_line={}, end_line={})`] ...\n",
-                p.display(),
-                p.display(),
-                omit_start,
-                chunk_end
+                "\n... [truncated {omitted_chars} chars (lines {omit_start}-{omit_end} of {total_lines}{err_tag}); full output saved to `{hint_path}` - continue with `read_file(path=\"{hint_path}\", start_line={omit_start}, end_line={chunk_end})`] ...\n",
             )
         }
         None => format!(
@@ -367,5 +364,27 @@ mod tests {
         assert!(!summary.contains("first_err="), "{summary}");
         let failed = build_compact_summary("false", 1, 2, &shaped);
         assert!(failed.contains("first_err=hello world"), "{failed}");
+    }
+
+    #[test]
+    fn spillover_read_file_hint_uses_forward_slashes() {
+        let dir = std::env::temp_dir().join(format!("mcx_shaper_slash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = "ok line\n".repeat(400);
+        let shaped = shape_output(&raw, 400, Some(&dir), 7);
+        assert!(shaped.truncated);
+        assert!(
+            !shaped.text.contains("read_file(path=\"" )
+                || !shaped
+                    .text
+                    .split("read_file(path=\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .unwrap_or("")
+                    .contains('\\'),
+            "read_file path hint must not contain unescaped backslashes: {}",
+            shaped.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

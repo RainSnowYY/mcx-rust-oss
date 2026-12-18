@@ -2,6 +2,18 @@
 
 All notable changes to Mcx-Rust will be documented in this file.
 
+## [3.7.0] - 2026-12-19
+
+### Added
+- **`code_outline` tool (15th)**: pure-`std` heuristic structural outline for Rust / Python / JS / TS / Go files or directories (`struct` / `enum` / `trait` / `impl` / `fn` / `class` / `def` / `interface` ...), honors `.gitignore`, skips `target` / `.git`, and caps output with a `max_chars` budget (plus `max_depth` / `max_files` for directory scans). Read-only (L0), parallel-safe, and whitelisted for `subagent`.
+- **`/doctor` and `mcx --doctor`**: read-only self-check covering workspace instructions (`MCX.md` / `AGENTS.md`), config hit and legacy fallback status, gateway reachability (cancellable short-timeout probe), shell / `rg` availability, Computer Use mode, and session / context headroom — rendered as a Clear Frost checklist card.
+- **Composer caret & selection**: mouse clicks place the caret precisely (CJK / Emoji double-width, soft wrap, horizontal scroll); keyboard selection (`Shift+arrows/Home/End`, `Ctrl+A`), selection-aware `Backspace` / `Delete`, and type/paste replacement of the selection.
+
+### Changed
+- **`PlatformHooks::shell_probe`** bridges Windows PowerShell / POSIX shell detection for `/doctor` without any platform code in `mcx-core`; `/doctor` is cancellable and never freezes the TUI.
+- **`tools/shaper.rs`**: spillover `read_file` hints use forward-slash paths; **`tools/fs_tools.rs`** exposes `resolve_ripgrep` for reuse.
+- **Docs**: README / README_EN (TUI screenshot, 15 tools, `/doctor`, v3.7 highlights), `AGENTS.md`, `docs/ARCHITECTURE.md`, and `docs/CODEBASE_MAP.md` synced to v3.7.0.
+
 ## [3.6.1] - 2026-12-18
 
 ### Fixed

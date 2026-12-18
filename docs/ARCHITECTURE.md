@@ -11,7 +11,7 @@ mcx-cli ──▶ mcx-tui ──▶ mcx-core ──▶ mcx-gw
 ```
 
 - **`mcx-gw`**: Reusable HTTP connection pool, SSE line parser, dual-protocol request/response adapter (`/chat/completions` and `/responses`), `reasoning_content` passthrough, and `Usage` / `cached_tokens` extraction. Zero UI or filesystem side effects.
-- **`mcx-core`**: Strongly typed `Message` enum, agent execution loop (`agent.rs`), 3-tier `ApprovalGate` (`approval.rs` + `UiSink::request_approval`), configuration & session persistence, zero-allocation slash-command parser (`slash.rs`), application state (`state.rs`), undo stack (`undo.rs`), background job manager (`jobs.rs`), read-only parallel `subagent.rs`, optional JSONL call tracing (`trace.rs`), and the 14 tools under `tools/` (including the error-aware output shaper in `tools/shaper.rs`).
+- **`mcx-core`**: Strongly typed `Message` enum, agent execution loop (`agent.rs`), 3-tier `ApprovalGate` (`approval.rs` + `UiSink::request_approval`), configuration & session persistence, zero-allocation slash-command parser (`slash.rs`), application state (`state.rs`), undo stack (`undo.rs`), background job manager (`jobs.rs`), read-only parallel `subagent.rs`, optional JSONL call tracing (`trace.rs`), and the 15 tools under `tools/` (including the error-aware output shaper in `tools/shaper.rs` and the pure-`std` `code_outline` skeleton tool in `tools/outline.rs`), plus read-only `/doctor` diagnostics (`doctor.rs`).
 - **`mcx-tui`**: Custom alt-screen viewport with line-level differential rendering (`viewport.rs`), streaming Markdown & adaptive table renderer (`markdown.rs`), CJK/ANSI display-width & escape sanitizer (`width.rs`), virtual character-screen test harness (`screen.rs`), single-owner event pump (`inputbus.rs`), multi-line composer (`composer.rs`), interactive filter picker (`choice.rs`), inline approval bar (`approval.rs`), 360ms `MX` empty-screen splash (`splash.rs`), and theme/OSC capability gating (`theme.rs`).
 - **`mcx-win`**: The **only** crate permitted to contain `#[cfg(windows)]`. Provides native Win32 clipboard image/text access, console clock helpers, taskbar attention flash, and Windows process handling. Non-Windows targets compile clean stub implementations.
 - **`mcx-cli`**: Argument parsing (`clap`), TTY vs. non-TTY pipe mode routing, lock-free panic terminal restoration hook, and the first-run configuration wizard (`wizard.rs`).
@@ -28,8 +28,8 @@ All Windows-specific APIs and `#[cfg(windows)]` gates stay strictly inside `mcx-
 - Supports `prompt_cache_key` and explicit cache-control hints with automatic 400-error downgrade for strict proxy gateways.
 
 ### 3. Parallel Read-Only Execution & Subagent
-- Read-only tools (`read_file`, `read_many_files`, `list_files`, `search_files`, `web_fetch`, and `subagent`) are batched and executed concurrently via `tokio::task::JoinSet`.
-- `subagent` runs in-process with an isolated temporary message history and a hard-locked whitelist of 5 read-only tools—preventing write races and recursive spawning while returning concise findings to the parent turn.
+- Read-only tools (`read_file`, `read_many_files`, `list_files`, `search_files`, `code_outline`, `web_fetch`, and `subagent`) are batched and executed concurrently via `tokio::task::JoinSet`.
+- `subagent` runs in-process with an isolated temporary message history and a hard-locked whitelist of 6 read-only tools—preventing write races and recursive spawning while returning concise findings to the parent turn.
 
 ### 4. Non-Blocking Shell Adoption
 - Foreground shell commands that run past `yield_after_sec` (default 90s when no explicit `timeout_sec` is set) are seamlessly handed off to `JobManager::adopt` without killing the child process or dropping buffered output.

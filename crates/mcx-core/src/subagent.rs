@@ -1,7 +1,7 @@
 //! Lightweight in-process read-only subagent for parallel context-isolated exploration.
 //!
 //! Runs inside `mcx-core` with zero extra crates and zero `#[cfg(windows)]` code:
-//! - Whitelisted read-only tools only (`read_file`, `read_many_files`, `list_files`, `search_files`, `web_fetch`).
+//! - Whitelisted read-only tools only (`read_file`, `read_many_files`, `list_files`, `search_files`, `code_outline`, `web_fetch`).
 //! - Never exposes `subagent` to itself (prevents recursion).
 //! - Discards intermediate file reads when finished so the parent conversation's KV Cache stays clean.
 
@@ -313,7 +313,7 @@ mod tests {
             .into_iter()
             .filter_map(|s| s["function"]["name"].as_str().map(ToString::to_string))
             .collect();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         assert!(names
             .iter()
             .all(|n| ToolName::parse(n).is_some_and(ToolName::is_subagent_allowed)));

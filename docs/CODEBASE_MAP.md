@@ -1,7 +1,7 @@
 # MCX-Rust Codebase Map (`mcx-rust-oss`)
 
-> **Snapshot**: `2026-12-18` (**MCX v3.6.1**: `#`-free Frost Markdown, `/cd -` & `last_cwd`, keyless `web_fetch` search, `undo_history`, shell anti-hang + watchdog, `rg --no-config` + round-robin cap, `subagent` effort/120s timeout, `computer` `Ask` + `double_click`/`wait_ms`, no-Shift drag-select & auto-copy, `shaper.rs` output shaping, strict `[workspace.lints]`) · **6 Crates · ~33kL** (`3.10 MiB` Release, 185 tests)
-> **Usage**: Read this map FIRST instead of scanning all 24k+ lines. Always `view_file` target lines before patching, check **§2 Coupling Chains**, and **after any feature/tool/prompt update, verify & sync `prompt.rs`, `tools/mod.rs`, `README*`, `AGENTS.md`, and this map** (keep map <= 18 KB).
+> **Snapshot**: `2026-12-19` · **MCX v3.7.0**: composer caret/selection · `code_outline` · `/doctor` & `--doctor` · **6 Crates · ~34.5kL** · `3.13 MiB`, 193 tests
+> **Usage**: Read this map FIRST instead of scanning all 24k+ lines; `view_file` target lines before patching; check **§2 Coupling Chains**; after any tool/prompt change sync `prompt.rs`, `tools/mod.rs`, `README*`, `AGENTS.md` and this map (<= 18 KB).
 
 ## 1. Architecture & Hard Rules
 
@@ -21,13 +21,13 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 
 | Chain | Files & Exact Sync Points | Hidden Trap / Invariant |
 |---|---|---|
-| **A. Tools (5 files)** | `mcx-gw/types.rs` (`KNOWN_TOOLS`, 14 tools) · `mcx-core/tools/mod.rs` (`ToolName`, `tool_schemas`, `tool_schemas_for`, `execute_readonly_tool`, `execute_tool`) · `mcx-core/approval.rs` (`classify`, `check`) · `mcx-core/agent.rs` (`format_tool_label`, `run_ask_user_tool`, parallel batch) · `mcx-core/subagent.rs` (`subagent_schemas`) | Read-only tools share `tools::execute_readonly_tool()`. `computer` defaults to `Ask` on desktop (forced `Off` in `mcx-android-ffi`), injected ONLY via `tool_schemas_for(true)` when `computer_mode != Off`. `undo_history` (`list`/`diff` L0; `restore` ALWAYS prompts even in YOLO) & `ask_user` (L0) stay serial + subagent-disallowed. Omitting `KNOWN_TOOLS` breaks inline tool parsing. |
-| **B. Slash Cmds (4 files)** | `mcx-core/slash.rs` (`SlashCmd`, `parse_slash`) · `mcx-core/state.rs` (`needs_cancel_guard`, `format_help_card`) · `mcx-core/commands.rs` · `mcx-tui/composer.rs` (`COMMANDS`) | **DEADLOCK**: Interactive picker commands (`/model`, `/resume`, `/cd`, `/effort`, `/mode`, `/computer`) MUST return `false` in `needs_cancel_guard()`, else `CancelGuard` holds `inputbus` lease and deadlocks `Choice::open`. |
+| **A. Tools (5 files)** | `mcx-gw/types.rs` (`KNOWN_TOOLS`, 15 tools) · `mcx-core/tools/mod.rs` (`ToolName`, `tool_schemas`, `tool_schemas_for`, `execute_readonly_tool`, `execute_tool`) · `mcx-core/approval.rs` (`classify`, `check`) · `mcx-core/agent.rs` (`format_tool_label`, `run_ask_user_tool`, parallel batch) · `mcx-core/subagent.rs` (`subagent_schemas`) | Read-only tools share `tools::execute_readonly_tool()` (incl. `code_outline`; 6 subagent-allowed). `computer` defaults to `Ask` on desktop (forced `Off` in `mcx-android-ffi`), injected ONLY via `tool_schemas_for(true)` when `computer_mode != Off`. `undo_history` (`list`/`diff` L0; `restore` ALWAYS prompts even in YOLO) & `ask_user` (L0) stay serial + subagent-disallowed. Omitting `KNOWN_TOOLS` breaks inline tool parsing. |
+| **B. Slash Cmds (4 files)** | `mcx-core/slash.rs` (`SlashCmd`, `parse_slash`) · `mcx-core/state.rs` (`needs_cancel_guard`, `format_help_card`) · `mcx-core/commands.rs` · `mcx-tui/composer.rs` (`COMMANDS`) | **DEADLOCK**: Interactive picker commands (`/model`, `/resume`, `/cd`, `/effort`, `/mode`, `/computer`) MUST return `false` in `needs_cancel_guard()`, else `CancelGuard` holds `inputbus` lease and deadlocks `Choice::open`. Non-interactive cancellable probes (`/compact`, `/doctor`, `!cmd`) return `true`. |
 | **C. InputBus & Modals (6 files)** | `inputbus.rs` (sole reader thread, `BUS`, `lease()`) · `cancel.rs` (`PENDING_GLOBAL`, `PauseCancelGuard`, `CancelGuard`) · `approval.rs` · `splash.rs` · `choice.rs` · `composer.rs` | Only ONE `Lease` at a time. `approval.rs` MUST call `PauseCancelGuard::acquire()` before `lease()`. `splash.rs` stashes keypress via `stash_pending()` for `composer` to drain via `take_pending()`. `main.rs` sets `input_active` during `read_line`. |
-| **D. Viewport & Overlays (5 files)** | `viewport.rs` (`COMPOSER_ROWS=5`, `SPINNER_ROWS=1`, `BOTTOM_ROWS=6`, `overlay_choice`, `splash_rows`, `selection`, `render(false)` 60fps) · `composer.rs` · `approval.rs` · `choice.rs` · `main.rs` · `sink.rs` | `build_bottom`/`build_locked_bottom` MUST emit 5 rows. 75ms ticker skips `refresh_bottom` during overlays, ticks stream cursor & copy-flash, and flushes `dirty`. |
+| **D. Viewport & Overlays (5 files)** | `viewport.rs` (`COMPOSER_ROWS=5`, `SPINNER_ROWS=1`, `BOTTOM_ROWS=6`, `overlay_choice`, `splash_rows`, `selection`, `render(false)` 60fps) · `composer.rs` · `approval.rs` · `choice.rs` · `main.rs` · `sink.rs` | `build_bottom`/`build_locked_bottom` MUST emit 5 rows. 75ms ticker skips `refresh_bottom` during overlays, ticks cursor/copy-flash, flushes `dirty`. |
 | **E. Config & CLI (4 files)** | `mcx-core/config.rs` (`FileConfig`, `CliOverrides`, `Config`, `load_config`) · `mcx-cli/main.rs` (`Cli`) · `mcx-cli/wizard.rs` · `mcx-core/session.rs` | Adding a config field requires syncing `FileConfig` (camelCase), `CliOverrides`, `Config`, and `Cli`. Home directory resolution shares `mcx_core::home_dir()`. |
 | **F. Trait Bridges** | `UiSink` (`mcx-core/agent.rs`: incl. `on_reasoning_delta`) → `TuiSink` (`mcx-tui/sink.rs`) & `PlainSink` (`mcx-cli/main.rs`). `PlatformHooks` (`mcx-core/tools/mod.rs`) → `DefaultPosixPlatform` & `HostPlatform` (`mcx-win/lib.rs`). | Always give new `UiSink` methods a default body so pipe mode & test sinks don't break. |
-| **G. Globals & Debug** | `mcx-gw/client.rs` (`SET` 400-downgrade cache, `CLIENT`) · `inputbus.rs` (`BUS`) · `cancel.rs` (`PENDING_GLOBAL`, `PAUSE_FOR_MODAL`) · Env: `MCX_DEBUG`, `MCX_DEBUG_FILE`. | `SET` caches `(base_url, model, opt)` 400 downgrades process-wide. |
+| **G. Globals & Debug** | `mcx-gw/client.rs` (`SET` 400-downgrade cache, `CLIENT`) · `inputbus.rs` (`BUS`) · `cancel.rs` (`PENDING_GLOBAL`, `PAUSE_FOR_MODAL`) · Env: `MCX_DEBUG`, `MCX_DEBUG_FILE`. | `SET` caches `(base_url, model, opt)` downgrades. |
 
 ## 3. Task-to-File Jump Table (精确跳转)
 
@@ -61,25 +61,27 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 - `client.rs` (~1.6kL): `SET` (400-downgrade cache), `shared_client`, `wait_cancel`, `StreamDelta`, `call_gateway`, `call_gateway_with_reasoning` (`/chat/completions` & `/responses`, SSE, idle timeout, retry).
 
 ### `crates/mcx-core/` (~9.1kL)
-- `lib.rs` (57L): Exports, `home_dir()` (`USERPROFILE` → `HOME` → `HOMEDRIVE+HOMEPATH`, zero `dirs` crate), `VERSION_STRING`, `lock_unpoison`.
+- `lib.rs` (57L): Exports, `home_dir()` (`USERPROFILE` → `HOME` → `HOMEDRIVE+HOMEPATH`), `VERSION_STRING`, `lock_unpoison`.
 - `config.rs` (~970L): `DEFAULT_*`, `ComputerMode` (default `Ask`), `FileConfig`, `CliOverrides`, `Config` (incl. `computer_mode`, `computer_deny_processes`, `subagent_model`, `subagent_effort`), `load_config`, `save_global_config`, `save_user_config`, `save_full_config`.
 - `session.rs` (~425L): `LocalState` (incl. `last_cwd`, `prev_cwd`), `SessionMeta`, `SessionRecord`, `sanitize_messages_for_disk`, `save_session`, `list_saved_sessions`, `find_session_by_id_or_latest`.
-- `prompt.rs` (~540L): `detect_model_family`, `load_layered_instructions`, `load_skills`, `load_skill_body`, `build_system_prompt` (KV-cache static prefix + `# Session Context` dynamic suffix with live `cwd`/`approval`/`computer_mode` truth), `estimate_tokens`.
+- `prompt.rs` (~540L): `detect_model_family`, `load_layered_instructions`, `load_skills`, `load_skill_body`, `build_system_prompt` (KV-cache static prefix + `# Session Context` suffix: `cwd`/`approval`/`computer_mode`), `estimate_tokens`.
 - `slash.rs` (104L): `SlashCmd<'a>`, `parse_slash`, `strip_invisible`.
-- `state.rs` (~620L): `AppState`, `LineAction`, `needs_cancel_guard`, `adopt_session`, `format_status_card`, `apply_workspace_switch`, `record_workspace_switch`, `resolve_cd_path`, `toggle_approval_mode`, `apply_model_switch`, `replayable`, `format_help_card`.
+- `state.rs` (~620L): `AppState`, `LineAction`, `needs_cancel_guard`, `adopt_session`, `format_status_card`, `apply_workspace_switch`, `resolve_cd_path`, `toggle_approval_mode`, `apply_model_switch`, `format_help_card`.
 - `commands.rs` (1,015L): `AppState::handle_input_line*` (slash match incl. `/cd -`, `/copy`, `/mouse` + job notice prepend + `run_agent_turn`).
-- `agent.rs` (~1.7kL): `AskUserOption`, `AskUserAnswer`, `UiSink`, `TurnWatchdog` (shell non-zero decoupled), `prune_old_images`, `strip_old_reasoning`, `filter_duplicate_tool_calls`, `trim_old_tool_outputs`, `format_tool_label`, `run_ask_user_tool`, `build_tool_batches`, `run_agent_turn`.
+- `agent.rs` (~1.7kL): `AskUserOption`, `AskUserAnswer`, `UiSink`, `TurnWatchdog`, `prune_old_images`, `strip_old_reasoning`, `filter_duplicate_tool_calls`, `trim_old_tool_outputs`, `format_tool_label`, `run_ask_user_tool`, `build_tool_batches`, `run_agent_turn`.
 - `approval.rs` (~700L): `ApprovalMode`, `RiskLevel`, `ApprovalRequest`, `ApprovalDecision`, `ApprovalGate` (`classify` incl. L0 `ask_user`, `check`, independent `computer_mode`), `is_high_risk_command`, `is_high_risk_computer_keys`, `is_path_inside_workspace`.
-- `subagent.rs` (~260L): `subagent_schemas`, `run_subagent_tool` (5 read-only tools via `execute_readonly_tool`, no recursion).
-- `jobs.rs` (537L): `JobManager` (`spawn`, `adopt`, `drain_completed_notices`, `list`, `logs` [running PID/elapsed hint], `stop`, `stop_all`), `JobStatus` (`unwrap_or(-1)` -> `exited(unknown)`), `spawn_ring_reader`.
+- `subagent.rs` (~260L): `subagent_schemas`, `run_subagent_tool` (6 read-only tools incl. `code_outline`, no recursion).
+- `jobs.rs` (537L): `JobManager` (`spawn`, `adopt`, `drain_completed_notices`, `list`, `logs`, `stop`, `stop_all`), `JobStatus` (`unwrap_or(-1)` -> `exited(unknown)`), `spawn_ring_reader`.
 - `undo.rs` (296L): `UndoStack` (max 20 turns: `begin_turn`, `snapshot`, `restore_in_turn`, `format_last_diff`, `commit_turn`, `undo_last`).
-- `tools/mod.rs` (~1.46kL): `ToolName` (14 tools, incl. `AskUser`, `UndoHistory`), `ToolResult`, `WindowInfo`, `CaptureMeta`, `MouseButton`, `MouseOp`, `PlatformHooks`, `DefaultPosixPlatform`, `middle_truncate`, `tool_schemas` (13 base), `tool_schemas_for` (14 w/ `computer`), `is_parallel_safe_tool`, `ToolContext`, `execute_readonly_tool`, `execute_tool`.
+- `doctor.rs`: `CheckStatus`, `CheckItem`, `DoctorReport`, `SessionSnapshot`, `DoctorInput`, `run_doctor` (read-only diagnostics, cancellable 3s gateway probe, `PlatformHooks::shell_probe`).
+- `tools/mod.rs` (~1.5kL): `ToolName` (15 tools), `ToolResult`, `WindowInfo`, `CaptureMeta`, `MouseButton`, `MouseOp`, `PlatformHooks` (+ `shell_probe`), `DefaultPosixPlatform`, `middle_truncate`, `tool_schemas` (14 base), `tool_schemas_for` (15 w/ `computer`), `is_parallel_safe_tool`, `ToolContext`, `execute_readonly_tool`, `execute_tool`.
+- `tools/outline.rs`: `SymbolEntry`, `code_outline_tool` (pure-`std` outline: Rust/Python/JS/TS/Go, `.gitignore` + `SKIP_DIRS`, `max_chars`).
 - `tools/computer.rs` (~1.16kL): `ComputerSession`, `BUILTIN_DENY_PROCESSES`, `computer_tool_schema`, `resolve_physical_point`, `match_window`, `format_visible_windows_brief`, `format_computer_label`, `run_computer_tool` (10 actions incl. `double_click`, `wait_ms`, `auto_screenshot`).
 - `tools/edit.rs` (~1.1kL): `mtime_of`, `plan_edits` (4-level fuzzy + reindent + conditional stale-mtime fuzzy guard), `apply_edit_plan`, `edit_file_tool`, `write_file_tool` (post-write byte-length check).
-- `tools/fs_tools.rs` (~790L): `glob_to_regex`, `read_file_tool`, `read_many_files_tool`, `list_files_tool`, `search_files_tool` (`rg --no-config`, >200 match per-file banner + round-robin sampling, `files_only: true`), `load_image_data_url`, `extract_prompt_image_paths`, `view_image_tool`.
+- `tools/fs_tools.rs` (~790L): `glob_to_regex`, `resolve_ripgrep`, `read_file_tool`, `read_many_files_tool`, `list_files_tool`, `search_files_tool` (`rg --no-config`, >200 match per-file banner + round-robin sampling, `files_only: true`), `load_image_data_url`, `extract_prompt_image_paths`, `view_image_tool`.
 - `tools/shell.rs` (561L): `clean_shell_text`, `is_dangerous_command`, `writes_to_disk`, `resolve_shell_cd`, `collect_shell_snapshot_targets`, `run_shell`, `run_shell_with_yield`.
 - `tools/web.rs` (~230L): `web_fetch_tool` (browser headers, 2 cancel-aware retries, newline-preserving `strip_html` + entity decode, keyless DuckDuckGo/Bing HTML search via `query`).
-- `tools/shaper.rs` (~370L): `clean_shell_text`, `is_error_line`, `ShapedOutput` (head+error+tail shaping, spillover log).
+- `tools/shaper.rs` (~370L): `clean_shell_text`, `is_error_line`, `ShapedOutput` (head+error+tail shaping, forward-slash spillover log hints).
 - `trace.rs` (~120L): `enabled`, `record_gateway`, `ToolTrace`, `record_tool` — optional `MCXR_TRACE_PATH` JSONL trace.
 
 ### `crates/mcx-tui/` (~7.5kL)
@@ -95,13 +97,12 @@ mcx-cli (~1.3kL, +serve.rs) ─▶ mcx-tui (~7.5kL) ─▶ mcx-core (~9.1kL, +pr
 - `markdown.rs` (1,230L): `MarkdownStream` (`in_code`, `preview_partial`, `line`, `flush`), Clear Frost H1/H2/H3, `[x]/[ ]` tasks, `~~strike~~`, numbered lists, blockquote bar, adaptive tables (`hairline` + `h2`), `inline`/`inline_styled`, pure-Rust 11-lang `highlight_code_line` (incl. Python f-string prefix & `{var}` interpolation).
 - `theme.rs` (298L): Clear Frost 17 semantic TrueColor + xterm-256 helpers (`h1`–`hairline`), `format_directory`, `format_tokens`, `supports_truecolor`, `gradient_text*`, `shimmer_text`, `osc8_*_link`.
 - `width.rs` (464L): `strip_ansi`, `strip_unsafe_ansi`, `sanitize_single_line`, `sanitize_single_line_ansi`, `char_width`, `display_width`, `truncate_display`, `truncate_ansi_keep` (both unconditionally sanitize single-line/controls), `wrap_line` (expands tabs to 4 spaces & strips stray controls).
-- `replay.rs` (133L): `replay` (400L/msg, 2000L budget).
-- `screen.rs` (366L): Virtual terminal `Screen` for headless frame assertions.
+- `replay.rs` (133L): `replay` (400L/msg, 2000L budget); `screen.rs` (366L): virtual `Screen` for headless frame assertions.
 
 ### `crates/mcx-win/` (~2.0kL) & `crates/mcx-cli/` (~1.3kL)
 - `mcx-win/lib.rs` (~1.46kL): `is_windows_platform`, `init_computer_runtime`, `global_tool_cancel_gen`, `ensure_global_cancel_hotkey`, `WinKey`/`WinInputEvent`/`SurrogateAssembler`, `mod win32`, `HostPlatform` impl `PlatformHooks` (UTF-8 no-BOM PowerShell + `chcp 65001` + `PYTHONUTF8`/`PYTHONIOENCODING`).
 - `mcx-win/computer.rs` (~720L, `#[cfg(windows)]`): Per-Monitor V2 DPI, `SelfGuard`, `Ctrl+Shift+X` global hotkey thread, pure GDI `BitBlt` + dynamic `gdiplus.dll` Bicubic JPEG/PNG `capture_region`, `list_windows`, `focus_window`, `foreground_window`, `get_clipboard_text`, `send_mouse`, `send_keys`, `send_unicode_text`.
-- `mcx-cli/main.rs` (999L): `Cli` (incl. `--computer`, `--serve`), `PlainSink`, `main` (`init_computer_runtime`), `sync_bottom_info`, `update_window_title`, `run_tui` (4-row header, raw mode + panic hook, `play_splash`, `StreamPump::run` task + 75ms ticker, clean abort on exit).
+- `mcx-cli/main.rs` (999L): `Cli` (incl. `--doctor`, `--computer`, `--serve`), `PlainSink`, `main` (`init_computer_runtime`), `sync_bottom_info`, `update_window_title`, `run_tui` (4-row header, raw mode + panic hook, splash, `StreamPump` + 75ms ticker, clean exit).
 - `mcx-cli/serve.rs`: Remote HTTP + SSE server (`--serve --bind 0.0.0.0:3426`, Bearer Token auth, `/api/v1/health|status|sessions|events`, compatible with MCX Mobile PC Remote).
 - `mcx-cli/wizard.rs` (165L): `WizardOutcome`, `run_first_run_wizard`.
 - `mcx-cli/build.rs` (51L): Embeds `assets/mcx-solid.ico` via MinGW `windres`.

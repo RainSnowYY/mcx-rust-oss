@@ -749,6 +749,10 @@ pub fn format_tool_label(tc: &ToolCall) -> String {
             let act = a.get("action").and_then(Value::as_str).unwrap_or("list");
             return format!("undo_history · {}", collapse_single_line(act, 16));
         }
+        if name == "code_outline" {
+            let p = a.get("path").and_then(Value::as_str).unwrap_or(".");
+            return format!("code_outline {}", collapse_single_line(p, 200));
+        }
         if let Some(arr) = a.get("paths").and_then(Value::as_array) {
             return format!("{} ({} files)", name, arr.len());
         }

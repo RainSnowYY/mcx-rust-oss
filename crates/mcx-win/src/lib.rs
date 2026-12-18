@@ -1418,6 +1418,10 @@ impl PlatformHooks for HostPlatform {
         is_windows_platform()
     }
 
+    fn shell_probe(&self) -> (String, bool) {
+        ("powershell.exe".to_string(), bash_path().is_some())
+    }
+
     fn build_shell_command(&self, command: &str, cwd: &Path) -> tokio::process::Command {
         let clean_cwd = strip_verbatim_prefix(cwd);
         #[cfg(windows)]
