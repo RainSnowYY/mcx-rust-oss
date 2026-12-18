@@ -1,0 +1,13 @@
+[package]
+name = "mcx-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+mcx-core = { path = "../mcx-core" }
+tokio.workspace = true
+
+[lints]
+workspace = true

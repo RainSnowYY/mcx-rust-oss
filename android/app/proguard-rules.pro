@@ -1,0 +1,2 @@
+-keep class com.mcx.mobile.engine.NativeBridge { *; }
+-keep interface com.mcx.mobile.engine.NativeBridge$EventCallback { *; }

@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mcx-gw",
+    "crates/mcx-core",
+    "crates/mcx-win",
+    "crates/mcx-tui",
+    "crates/mcx-cli",
+    "crates/mcx-android-ffi",
+]
+
+[workspace.package]
+version = "3.6.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "signal", "io-util", "io-std", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
+base64 = "0.22"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+undocumented_unsafe_blocks = "deny"
+let_underscore_future = "deny"
+perf = { level = "deny", priority = -1 }

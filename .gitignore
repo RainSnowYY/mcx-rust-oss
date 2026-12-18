@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Local configuration & secrets
+minicodex.json
+.env
+.env.*
+
+# Internal handoff notes & local Windows Store packaging drafts (never published)
+_gemini_handoff/
+msstore/
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+.DS_Store
+Thumbs.db
