@@ -14,8 +14,8 @@ use crate::tools::{
 };
 use crate::undo::UndoStack;
 use mcx_gw::{
-    call_gateway_with_reasoning, ContentPart, GatewayRequestConfig, ImageUrlPart, Message,
-    StreamDelta, ToolCall, Usage,
+    call_gateway_with_reasoning, ContentPart, GatewayReply, GatewayRequestConfig, ImageUrlPart,
+    Message, StreamDelta, ToolCall, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,6 +23,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 use tokio::sync::{watch, Semaphore};
+
+/// Context folding: stay append-only while under 85% of the window; once crossed, fold
+/// old tool outputs down to 60% in a single batch.
+const FOLD_TRIGGER_RATIO: f64 = 0.85;
+const FOLD_TARGET_RATIO: f64 = 0.60;
+/// Most recent messages that batch folding never touches.
+const KEEP_RECENT_MESSAGES: usize = 12;
+/// Tool outputs shorter than this (chars) are not worth folding.
+const MIN_FOLD_CHARS: usize = 900;
+/// Head / tail budgets kept by the blind fallback fold (when no compact summary exists).
+const FOLD_HEAD_CHARS: usize = 400;
+const FOLD_TAIL_CHARS: usize = 300;
+
+/// Parallel fan-out caps inside one read-only batch.
+const MAX_PARALLEL_READS: usize = 6;
+const MAX_PARALLEL_SUBAGENTS: usize = 3;
+/// Gateway retry budget per model request.
+const GATEWAY_RETRIES: usize = 3;
+
+/// Watchdog: identical-failure streak / same-tool failure streak thresholds, how many
+/// steps before the limit the model gets a wrap-up reminder, and how many leading
+/// argument chars identify a "same call".
+const WATCHDOG_SAME_FAILURE_LIMIT: usize = 3;
+const WATCHDOG_TOOL_FAILURE_LIMIT: usize = 2;
+const WATCHDOG_WRAPUP_STEPS: usize = 8;
+const WATCHDOG_SIG_CHARS: usize = 160;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskUserOption {
@@ -156,7 +182,7 @@ impl TurnWatchdog {
             self.last_error_sig = None;
             return None;
         }
-        let prefix: String = raw_args.chars().take(160).collect();
+        let prefix: String = raw_args.chars().take(WATCHDOG_SIG_CHARS).collect();
         let sig = format!("{}:{}", name, prefix);
         if self.last_error_sig.as_deref() == Some(&sig) {
             self.sig_streak += 1;
@@ -176,13 +202,13 @@ impl TurnWatchdog {
             self.tool_streak = 1;
         }
 
-        if self.sig_streak >= 3 {
+        if self.sig_streak >= WATCHDOG_SAME_FAILURE_LIMIT {
             return Some(format!(
                 "[System] Repeated identical failure ({}x on `{}`). Stop retrying the same call; change approach or report the blocker to the user.",
                 self.sig_streak, name
             ));
         }
-        if self.tool_streak >= 2 {
+        if self.tool_streak >= WATCHDOG_TOOL_FAILURE_LIMIT {
             return Some(format!(
                 "[System] `{}` failed {} times in a row. Adjust arguments or try a different approach instead of repeating.",
                 name, self.tool_streak
@@ -192,10 +218,10 @@ impl TurnWatchdog {
     }
 
     pub fn observe_steps(&self, step: usize) -> Option<String> {
-        if self.max_steps > 8 && step == self.max_steps - 8 {
+        if self.max_steps > WATCHDOG_WRAPUP_STEPS && step == self.max_steps - WATCHDOG_WRAPUP_STEPS {
             return Some(format!(
-                "[System] 8 steps remaining before the {}-step turn limit. Finish verification and summarize.",
-                self.max_steps
+                "[System] {} steps remaining before the {}-step turn limit. Finish verification and summarize.",
+                WATCHDOG_WRAPUP_STEPS, self.max_steps
             ));
         }
         None
@@ -334,8 +360,8 @@ pub fn trim_old_tool_outputs_with_meta(
     if context_window == 0 {
         return 0;
     }
-    let trigger = (context_window as f64) * 0.85;
-    let target = (context_window as f64) * 0.60;
+    let trigger = (context_window as f64) * FOLD_TRIGGER_RATIO;
+    let target = (context_window as f64) * FOLD_TARGET_RATIO;
     let mut est_tokens = match token_anchor {
         Some((real_prompt, at_len)) if real_prompt > 0 && at_len <= messages.len() => {
             (real_prompt as usize).saturating_add(estimate_tokens(&messages[at_len..]))
@@ -346,7 +372,7 @@ pub fn trim_old_tool_outputs_with_meta(
         return 0;
     }
     let protected_ids = latest_file_tool_call_ids(messages);
-    let keep_recent = 12usize;
+    let keep_recent = KEEP_RECENT_MESSAGES;
     let cutoff = messages.len().saturating_sub(keep_recent).max(1);
     let mut trimmed = 0;
     for msg in messages.iter_mut().take(cutoff).skip(1) {
@@ -362,7 +388,7 @@ pub fn trim_old_tool_outputs_with_meta(
             }
             _ => continue,
         };
-        if total <= 900 {
+        if total <= MIN_FOLD_CHARS {
             continue;
         }
         let before_est = estimate_tokens(std::slice::from_ref(msg));
@@ -382,12 +408,15 @@ pub fn trim_old_tool_outputs_with_meta(
 }
 
 fn fallback_fold_text(content: &str, total: usize) -> String {
-    let head: String = content.chars().take(400).collect();
-    let tail: String = content.chars().skip(total.saturating_sub(300)).collect();
+    let head: String = content.chars().take(FOLD_HEAD_CHARS).collect();
+    let tail: String = content
+        .chars()
+        .skip(total.saturating_sub(FOLD_TAIL_CHARS))
+        .collect();
     format!(
         "{}\n... [earlier tool output truncated by {} chars; re-read if needed] ...\n{}",
         head,
-        total.saturating_sub(700),
+        total.saturating_sub(FOLD_HEAD_CHARS + FOLD_TAIL_CHARS),
         tail
     )
 }
@@ -773,12 +802,7 @@ pub fn format_tool_label(tc: &ToolCall) -> String {
 }
 
 fn run_ask_user_tool(raw_args: &str, sink: &mut dyn UiSink) -> ToolResult {
-    let args: Value = serde_json::from_str(if raw_args.trim().is_empty() {
-        "{}"
-    } else {
-        raw_args
-    })
-    .unwrap_or_else(|_| json!({}));
+    let args = parse_args(raw_args);
 
     let question = args
         .get("question")
@@ -857,13 +881,9 @@ async fn run_parallel_safe_one(
 ) -> (ToolResult, HashMap<PathBuf, Option<SystemTime>>, Usage) {
     let name = tc.function.name.clone();
     let raw_args = tc.function.arguments.clone();
-    let args: Value = match serde_json::from_str(if raw_args.trim().is_empty() {
-        "{}"
-    } else {
-        &raw_args
-    }) {
+    let args: Value = match parse_args_strict(&raw_args) {
         Ok(v) => v,
-        Err(_) => {
+        Err(()) => {
             return (
                 ToolResult::err(crate::tools::format_p3_error(
                     &format!("Invalid JSON arguments for `{}`", name),
@@ -1053,26 +1073,83 @@ fn spawn_tool_cancel_bridge(
     (rx, Some(handle))
 }
 
-pub async fn run_agent_turn(user_text: &str, ctx: &mut TurnCtx<'_>) -> Result<TurnOutcome, String> {
-    let cfg = ctx.cfg;
-    let messages = &mut *ctx.messages;
-    let cwd = ctx.cwd;
-    let shell_cwd = &mut *ctx.shell_cwd;
-    let exe_dir = ctx.exe_dir;
-    let home_dir = ctx.home_dir;
-    let tool_meta = &mut *ctx.tool_meta;
-    let undo_stack = &mut *ctx.undo_stack;
-    let read_stamps = &mut *ctx.read_stamps;
-    let jobs = ctx.jobs;
-    let approval = &mut *ctx.approval;
-    let session_meta = ctx.session_meta;
-    let platform = ctx.platform;
-    let sink = &mut *ctx.sink;
-    let mut cancel = ctx.cancel.as_deref_mut();
-    let tool_cancel = ctx.tool_cancel.as_deref_mut();
-    let mut handled_skip_gen: u64 = tool_cancel.as_deref().map(|r| *r.borrow()).unwrap_or(0);
-    let steer_queue = ctx.steer_queue.clone();
+/// Strict JSON argument parse used where malformed arguments must be reported back to
+/// the model as an explicit error result.
+fn parse_args_strict(raw: &str) -> Result<Value, ()> {
+    let text = if raw.trim().is_empty() { "{}" } else { raw };
+    serde_json::from_str(text).map_err(|_| ())
+}
 
+/// Best-effort JSON argument parse for tools that accept empty arguments or report
+/// their own structured errors: malformed input degrades to `{}` instead of aborting.
+fn parse_args(raw: &str) -> Value {
+    parse_args_strict(raw).unwrap_or_else(|()| json!({}))
+}
+
+/// Per-turn mutable accumulators threaded through the phases of `run_agent_turn`.
+struct TurnAcc<'a> {
+    run_id: &'a str,
+    model: &'a str,
+    step: usize,
+    last_reply: Option<String>,
+    aborted: bool,
+    last_usage: Option<Usage>,
+    usage_anchor: Option<(u64, usize)>,
+    turn_usage: Usage,
+    timing: TurnTiming,
+}
+
+impl<'a> TurnAcc<'a> {
+    fn new(
+        session_meta: &'a SessionMeta,
+        cfg: &'a Config,
+        usage_anchor: Option<(u64, usize)>,
+    ) -> Self {
+        Self {
+            run_id: &session_meta.id,
+            model: &cfg.model,
+            step: 0,
+            last_reply: None,
+            aborted: false,
+            last_usage: None,
+            usage_anchor,
+            turn_usage: Usage::default(),
+            timing: TurnTiming::default(),
+        }
+    }
+
+    fn into_outcome(self, touched_files: usize) -> TurnOutcome {
+        TurnOutcome {
+            last_reply: self.last_reply,
+            touched_files,
+            aborted: self.aborted,
+            last_usage: self.last_usage,
+            usage_anchor: self.usage_anchor,
+            turn_usage: self.turn_usage,
+            timing: self.timing,
+        }
+    }
+}
+
+/// Result of one streamed model request inside the turn loop.
+enum ModelStep {
+    Reply(GatewayReply),
+    /// The user aborted the turn while the request was in flight.
+    Aborted,
+    /// Non-abort gateway failure; `run_agent_turn` commits undo state and saves the session.
+    Failed(String),
+}
+
+/// Phase 1 — prepare the user turn: prune stale images / reasoning from earlier turns,
+/// attach local images referenced in the prompt, surface finished background-job
+/// notices, and append the user message.
+fn prepare_turn(
+    user_text: &str,
+    messages: &mut Vec<Message>,
+    cwd: &Path,
+    jobs: &JobManager,
+    sink: &mut dyn UiSink,
+) {
     prune_old_images(messages);
     strip_old_reasoning(messages);
 
@@ -1111,6 +1188,519 @@ pub async fn run_agent_turn(user_text: &str, ctx: &mut TurnCtx<'_>) -> Result<Tu
         parts.extend(img_parts);
         messages.push(Message::user_parts(parts));
     }
+}
+
+/// Phase 2 — one streamed model request. Updates usage / timing / trace accumulators
+/// in `acc` and reports how the turn should proceed.
+async fn call_model_step(
+    gw_cfg: &GatewayRequestConfig,
+    messages: &[Message],
+    schemas: &[Value],
+    cancel: Option<&mut watch::Receiver<bool>>,
+    sink: &mut dyn UiSink,
+    acc: &mut TurnAcc<'_>,
+) -> ModelStep {
+    let gw_start = Instant::now();
+    let mut first_byte_ms: Option<u64> = None;
+    let step_no = acc.step as u64;
+    let result = call_gateway_with_reasoning(
+        gw_cfg,
+        messages,
+        Some(schemas),
+        |ev| match ev {
+            StreamDelta::Text(delta) => {
+                if first_byte_ms.is_none() {
+                    first_byte_ms = Some(gw_start.elapsed().as_millis() as u64);
+                }
+                sink.on_text_delta(delta);
+            }
+            StreamDelta::Reasoning(delta) => {
+                if first_byte_ms.is_none() {
+                    first_byte_ms = Some(gw_start.elapsed().as_millis() as u64);
+                }
+                sink.on_reasoning_delta(delta);
+            }
+        },
+        cancel,
+        GATEWAY_RETRIES,
+    )
+    .await;
+
+    match result {
+        Ok(reply) => {
+            acc.timing.gw_total_ms = acc
+                .timing
+                .gw_total_ms
+                .saturating_add(gw_start.elapsed().as_millis() as u64);
+            if acc.timing.gw_first_byte_ms.is_none() {
+                acc.timing.gw_first_byte_ms = first_byte_ms;
+            }
+            if let Some(u) = &reply.usage {
+                acc.turn_usage.add_assign(u);
+                if u.prompt_tokens > 0 {
+                    acc.usage_anchor = Some((u.prompt_tokens, messages.len()));
+                }
+                acc.last_usage = Some(u.clone());
+            }
+            crate::trace::record_gateway(acc.run_id, acc.model, step_no, reply.usage.as_ref());
+            ModelStep::Reply(reply)
+        }
+        Err(e) if e.aborted => ModelStep::Aborted,
+        Err(e) => ModelStep::Failed(e.message),
+    }
+}
+
+/// Publish a model reply into the transcript: text-completion callback, synthetic-ID
+/// namespacing, last-reply memory, and the assistant message (reasoning is kept only
+/// when the reply still asks for tools).
+fn record_model_reply(
+    reply: &mut GatewayReply,
+    messages: &mut Vec<Message>,
+    sink: &mut dyn UiSink,
+    acc: &mut TurnAcc<'_>,
+) {
+    if !reply.content.is_empty() {
+        sink.on_text_done();
+        acc.last_reply = Some(reply.content.clone());
+    }
+    namespace_synthetic_tool_ids(&mut reply.tool_calls, acc.step);
+    let reasoning_keep = if !reply.tool_calls.is_empty() {
+        reply.reasoning_content.clone()
+    } else {
+        None
+    };
+    messages.push(Message::assistant(
+        reply.content.clone(),
+        reply.tool_calls.clone(),
+        reasoning_keep,
+    ));
+}
+
+/// Wait for a concurrency permit unless the batch is cancelled first (cancellation wins
+/// even while queued on the semaphore).
+async fn acquire_or_cancel(
+    sem: Arc<Semaphore>,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let mut cancel_wait = cancel;
+    tokio::select! {
+        permit = sem.acquire_owned() => permit.ok(),
+        _ = wait_cancelled(&mut cancel_wait) => None,
+    }
+}
+
+/// Resolves once `cancel` flips to `true`; pends forever when no cancel channel is
+/// wired or the channel closes.
+async fn wait_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn cancelled_parallel_result() -> (ToolResult, HashMap<PathBuf, Option<SystemTime>>, Usage) {
+    (ToolResult::err("[Cancelled]"), HashMap::new(), Usage::default())
+}
+
+/// Execute one approved serial tool call. Every special-cased tool is matched through
+/// `ToolName` (no raw string comparisons), so a new tool cannot be half-wired into only
+/// one branch. Returns the tool result plus any usage the tool itself accounted for.
+async fn dispatch_serial_tool(
+    tc: &ToolCall,
+    tool: Option<ToolName>,
+    tctx: &mut ToolContext<'_>,
+    cancel: &mut watch::Receiver<bool>,
+    sink: &mut dyn UiSink,
+    computer_session: &mut ComputerSession,
+) -> (ToolResult, Usage) {
+    let args = parse_args(&tc.function.arguments);
+    match tool {
+        Some(ToolName::Subagent) => {
+            let (res, usage) = crate::subagent::run_subagent_tool(
+                &args,
+                tctx.cfg,
+                tctx.cwd,
+                tctx.exe_dir,
+                Some(cancel.clone()),
+            )
+            .await;
+            (res, usage)
+        }
+        Some(ToolName::ViewImage) => (
+            view_image_tool(&args, tctx.cwd, tctx.platform),
+            Usage::default(),
+        ),
+        Some(ToolName::Computer) => (
+            run_computer_tool(&args, &mut *tctx, computer_session, Some(cancel)).await,
+            Usage::default(),
+        ),
+        Some(ToolName::AskUser) => (
+            run_ask_user_tool(&tc.function.arguments, sink),
+            Usage::default(),
+        ),
+        _ => (
+            execute_tool(
+                &tc.function.name,
+                &tc.function.arguments,
+                &mut *tctx,
+                Some(cancel),
+            )
+            .await,
+            Usage::default(),
+        ),
+    }
+}
+
+/// Everything the tool phase of one model step touches, bundled so `run_parallel_batch`
+/// / `run_serial_batch` stay short-argument methods instead of 20-argument functions.
+/// Built fresh per step from `run_agent_turn`'s disjoint locals.
+struct ToolStep<'a> {
+    cfg: &'a Config,
+    cwd: &'a Path,
+    exe_dir: Option<&'a Path>,
+    shell_cwd: &'a mut PathBuf,
+    jobs: &'a JobManager,
+    platform: &'a dyn PlatformHooks,
+
+    messages: &'a mut Vec<Message>,
+    tool_meta: &'a mut HashMap<String, String>,
+    undo_stack: &'a mut UndoStack,
+    read_stamps: &'a mut HashMap<PathBuf, Option<SystemTime>>,
+    approval: &'a mut ApprovalGate,
+    sink: &'a mut dyn UiSink,
+    cancel: Option<&'a mut watch::Receiver<bool>>,
+    tool_cancel: Option<&'a mut watch::Receiver<u64>>,
+    steer_queue: Option<&'a Arc<Mutex<VecDeque<String>>>>,
+    watchdog: &'a mut TurnWatchdog,
+    computer_session: &'a mut ComputerSession,
+    seen_tool_ids: &'a mut HashSet<String>,
+    handled_skip_gen: &'a mut u64,
+
+    run_id: &'a str,
+    model: &'a str,
+    step: usize,
+    cwd_text: String,
+    responded_ids: HashSet<String>,
+    pending_notes: Vec<String>,
+    pending_images: Vec<ContentPart>,
+}
+
+impl ToolStep<'_> {
+    /// Run the tool phase of one model reply: skip duplicates, walk the batches
+    /// (parallel read-only fan-out vs serial barrier), then flush pending items.
+    async fn run(&mut self, tool_calls: &[ToolCall], acc: &mut TurnAcc<'_>) {
+        let (fresh_calls, dup_calls) = filter_duplicate_tool_calls(tool_calls, self.seen_tool_ids);
+        let batches = build_tool_batches(&fresh_calls);
+        let tool_phase_start = Instant::now();
+
+        for dup in &dup_calls {
+            let label = format_tool_label(dup);
+            self.sink
+                .on_tool_result(&label, true, "[已跳过重复工具调用]");
+            self.responded_ids.insert(dup.id.clone());
+            self.messages.push(Message::tool(
+                dup.id.clone(),
+                "[Skipped duplicate tool call]",
+            ));
+        }
+
+        for (is_parallel_batch, batch) in batches {
+            if self.cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
+                acc.aborted = true;
+                break;
+            }
+            // Fan-out requires >1 read-only tools and none of them `view_image`, which
+            // needs the platform layer and is therefore not safe to run concurrently.
+            let can_fan_out = is_parallel_batch
+                && batch.len() > 1
+                && batch
+                    .iter()
+                    .all(|tc| ToolName::parse(&tc.function.name) != Some(ToolName::ViewImage));
+            if can_fan_out {
+                self.run_parallel_batch(&batch, acc).await;
+            } else {
+                self.run_serial_batch(&batch, acc).await;
+            }
+        }
+
+        acc.timing.tool_total_ms = acc
+            .timing
+            .tool_total_ms
+            .saturating_add(tool_phase_start.elapsed().as_millis() as u64);
+        self.flush_pending(tool_calls, acc.aborted);
+    }
+
+    /// Execute a read-only batch concurrently (semaphore-capped). Results are collected
+    /// in batch order so write-back order is deterministic and independent of timing.
+    async fn run_parallel_batch(&mut self, batch: &[ToolCall], acc: &mut TurnAcc<'_>) {
+        let names: Vec<String> = batch.iter().map(format_tool_label).collect();
+        self.sink.on_tool_start(&format!(
+            "{} tools in parallel ({})",
+            batch.len(),
+            names.join(", ")
+        ));
+
+        let (batch_cancel_rx, bridge_handle) = spawn_tool_cancel_bridge(
+            self.cancel.as_deref(),
+            self.tool_cancel.as_deref(),
+            *self.handled_skip_gen,
+        );
+        let read_sem = Arc::new(Semaphore::new(MAX_PARALLEL_READS));
+        let subagent_sem = Arc::new(Semaphore::new(MAX_PARALLEL_SUBAGENTS));
+        let mut handles = Vec::with_capacity(batch.len());
+        for tc in batch.iter().cloned() {
+            let cfg_c = self.cfg.clone();
+            let cwd_c = self.cwd.to_path_buf();
+            let exe_c = self.exe_dir.map(Path::to_path_buf);
+            let cancel_c = Some(batch_cancel_rx.clone());
+            let sem = if ToolName::parse(&tc.function.name) == Some(ToolName::Subagent) {
+                Arc::clone(&subagent_sem)
+            } else {
+                Arc::clone(&read_sem)
+            };
+            handles.push(tokio::spawn(async move {
+                // Keep the permit for the whole tool call; dropping it early would let
+                // more than MAX_PARALLEL_* tasks run at once.
+                let Some(_permit) = acquire_or_cancel(sem, cancel_c.clone()).await else {
+                    return cancelled_parallel_result();
+                };
+                if cancel_c.as_ref().is_some_and(|r| *r.borrow()) {
+                    return cancelled_parallel_result();
+                }
+                run_parallel_safe_one(tc, cfg_c, cwd_c, exe_c, cancel_c).await
+            }));
+        }
+
+        // Preserve batch order without sorting and surface any task panic explicitly
+        // (never silently drop failed tasks and mislabel them as user-aborted).
+        let mut joined_items = Vec::with_capacity(batch.len());
+        for (tc, handle) in batch.iter().zip(handles) {
+            let item = match handle.await {
+                Ok(item) => item,
+                Err(join_err) => (
+                    ToolResult::err(format!("[Parallel tool error] {}", join_err)),
+                    HashMap::new(),
+                    Usage::default(),
+                ),
+            };
+            joined_items.push((tc, item));
+        }
+        if let Some(h) = bridge_handle {
+            h.abort();
+        }
+
+        // `handled_skip_gen` advances once per observed Ctrl+X so the next batch starts clean.
+        let turn_aborted_now = self.cancel.as_deref().is_some_and(|r| *r.borrow());
+        let tool_skipped_now = !turn_aborted_now
+            && self
+                .tool_cancel
+                .as_deref()
+                .is_some_and(|r| *r.borrow() > *self.handled_skip_gen);
+        if tool_skipped_now {
+            *self.handled_skip_gen = self.handled_skip_gen.saturating_add(1);
+        }
+
+        for (tc, (mut res, stamps, sub_u)) in joined_items {
+            acc.turn_usage.add_assign(&sub_u);
+            self.read_stamps.extend(stamps);
+            let label = format!("{} [parallel]", format_tool_label(tc));
+            if tool_skipped_now && !res.ok {
+                res.text = USER_SKIPPED_TOOL_MSG.to_string();
+                self.sink
+                    .on_tool_result(&label, false, "已跳过当前工具（Ctrl+X），继续对话");
+            } else {
+                let first_line = summarize_tool_output(&tc.function.name, &res);
+                self.sink.on_tool_result(&label, res.ok, &first_line);
+            }
+            self.finish_tool(tc, res, tool_skipped_now);
+        }
+    }
+
+    /// Execute a serial batch (or a single tool): approval gate → dispatch → UI → finish.
+    async fn run_serial_batch(&mut self, batch: &[ToolCall], acc: &mut TurnAcc<'_>) {
+        for tc in batch {
+            if self.cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
+                acc.aborted = true;
+                break;
+            }
+            let label = format_tool_label(tc);
+            if let Err(deny_msg) = self.approval.check(
+                &tc.function.name,
+                &tc.function.arguments,
+                self.cwd,
+                self.shell_cwd,
+                self.sink,
+            ) {
+                let tool_text = format!("User denied execution: {}", deny_msg);
+                self.sink.on_tool_result(&label, false, &deny_msg);
+                self.responded_ids.insert(tc.id.clone());
+                self.messages
+                    .push(Message::tool(tc.id.clone(), tool_text));
+                continue;
+            }
+            self.sink.on_tool_start(&label);
+
+            let (mut tool_cancel_rx, bridge_handle) = spawn_tool_cancel_bridge(
+                self.cancel.as_deref(),
+                self.tool_cancel.as_deref(),
+                *self.handled_skip_gen,
+            );
+            let tool = ToolName::parse(&tc.function.name);
+            let mut res = if *tool_cancel_rx.borrow() {
+                ToolResult::err("tool skipped before start")
+            } else {
+                let mut tctx = ToolContext {
+                    cwd: self.cwd,
+                    shell_cwd: &mut *self.shell_cwd,
+                    exe_dir: self.exe_dir,
+                    cfg: self.cfg,
+                    undo_stack: &mut *self.undo_stack,
+                    read_stamps: &mut *self.read_stamps,
+                    jobs: self.jobs,
+                    platform: self.platform,
+                };
+                let (res, usage) = dispatch_serial_tool(
+                    tc,
+                    tool,
+                    &mut tctx,
+                    &mut tool_cancel_rx,
+                    &mut *self.sink,
+                    &mut *self.computer_session,
+                )
+                .await;
+                acc.turn_usage.add_assign(&usage);
+                res
+            };
+            if let Some(h) = bridge_handle {
+                h.abort();
+            }
+            if res.compact_summary.is_none() {
+                if let Some(tool) = tool {
+                    let args_v = parse_args(&tc.function.arguments);
+                    res.compact_summary =
+                        crate::tools::auto_compact_summary(tool, &args_v, &res);
+                }
+            }
+
+            // Mirror the parallel path: Ctrl+X advances the skip generation exactly once.
+            let turn_aborted_now = self.cancel.as_deref().is_some_and(|r| *r.borrow());
+            let tool_skipped_now = !turn_aborted_now
+                && self
+                    .tool_cancel
+                    .as_deref()
+                    .is_some_and(|r| *r.borrow() > *self.handled_skip_gen);
+            if tool_skipped_now {
+                *self.handled_skip_gen = self.handled_skip_gen.saturating_add(1);
+            }
+            if tool_skipped_now {
+                res.ok = false;
+                res.text = USER_SKIPPED_TOOL_MSG.to_string();
+                self.sink
+                    .on_tool_result(&label, false, "已跳过当前工具（Ctrl+X），继续对话");
+            } else if let Some((exp, steps)) = &res.plan_update {
+                self.sink.on_plan(exp.as_deref(), steps);
+            } else {
+                let first_line = summarize_tool_output(&tc.function.name, &res);
+                self.sink.on_tool_result(&label, res.ok, &first_line);
+                let many = res.diffs.len() > 1;
+                for d in &res.diffs {
+                    let removed: Vec<String> =
+                        d.hunks.iter().flat_map(|h| h.removed.clone()).collect();
+                    let added: Vec<String> =
+                        d.hunks.iter().flat_map(|h| h.added.clone()).collect();
+                    self.sink.on_diff(&d.rel_path, &removed, &added, many);
+                }
+            }
+            self.finish_tool(tc, res, tool_skipped_now);
+        }
+    }
+
+    /// Common tail of every executed tool call (parallel and serial alike):
+    /// compact-summary capture → trace record → transcript push → image collection →
+    /// watchdog observation. `skipped` (Ctrl+X single-tool skip) suppresses the summary
+    /// and the watchdog so a user interruption never counts as a model failure.
+    fn finish_tool(&mut self, tc: &ToolCall, mut res: ToolResult, skipped: bool) {
+        if !skipped {
+            if let Some(summary) = res.compact_summary.take() {
+                self.tool_meta.insert(tc.id.clone(), summary);
+            }
+        }
+        crate::trace::record_tool(&crate::trace::ToolTrace {
+            run_id: self.run_id,
+            model: self.model,
+            turn: self.step as u64,
+            tool_name: &tc.function.name,
+            args: &tc.function.arguments,
+            cwd: &self.cwd_text,
+            ok: res.ok,
+            output: &res.text,
+        });
+        self.responded_ids.insert(tc.id.clone());
+        self.messages.push(Message::tool(tc.id.clone(), res.text));
+        if let Some(img) = res.image_part {
+            self.pending_images.push(img);
+        }
+        if !skipped {
+            if let Some(note) = self.watchdog.observe_tool_result(
+                res.ok,
+                &tc.function.name,
+                &tc.function.arguments,
+            ) {
+                self.pending_notes.push(note);
+            }
+        }
+    }
+
+    /// Close a tool phase. Ordering is an API invariant: every `tool_call` must receive
+    /// its tool response first, and only THEN watchdog notes, attached images and
+    /// mid-turn steering may be appended — never interleaved (some gateways reject
+    /// out-of-order tool messages).
+    fn flush_pending(&mut self, tool_calls: &[ToolCall], aborted: bool) {
+        ensure_tool_call_responses(self.messages, tool_calls, &mut self.responded_ids);
+        if let Some(note) = self.watchdog.observe_steps(self.step) {
+            self.pending_notes.push(note);
+        }
+        for note in self.pending_notes.drain(..) {
+            self.messages.push(Message::user(note));
+        }
+        if !self.pending_images.is_empty() {
+            let mut parts = vec![ContentPart::Text {
+                text: "[Image attachment]".to_string(),
+            }];
+            parts.append(&mut self.pending_images);
+            self.messages.push(Message::user_parts(parts));
+        }
+        if !aborted {
+            drain_steer_queue(self.steer_queue, self.messages, &mut *self.sink);
+        }
+    }
+}
+
+pub async fn run_agent_turn(user_text: &str, ctx: &mut TurnCtx<'_>) -> Result<TurnOutcome, String> {
+    let cfg = ctx.cfg;
+    let messages = &mut *ctx.messages;
+    let cwd = ctx.cwd;
+    let shell_cwd = &mut *ctx.shell_cwd;
+    let exe_dir = ctx.exe_dir;
+    let home_dir = ctx.home_dir;
+    let tool_meta = &mut *ctx.tool_meta;
+    let undo_stack = &mut *ctx.undo_stack;
+    let read_stamps = &mut *ctx.read_stamps;
+    let jobs = ctx.jobs;
+    let approval = &mut *ctx.approval;
+    let session_meta = ctx.session_meta;
+    let platform = ctx.platform;
+    let sink = &mut *ctx.sink;
+    let mut cancel = ctx.cancel.as_deref_mut();
+    let mut tool_cancel = ctx.tool_cancel.as_deref_mut();
+    let steer_queue = ctx.steer_queue.clone();
+
+    prepare_turn(user_text, messages, cwd, jobs, sink);
 
     undo_stack.begin_turn();
     let mut watchdog = TurnWatchdog::new(cfg.max_steps);
@@ -1120,14 +1710,9 @@ pub async fn run_agent_turn(user_text: &str, ctx: &mut TurnCtx<'_>) -> Result<Tu
     }
     let schemas = tool_schemas_for(computer_enabled);
     let mut computer_session = ComputerSession::new(home_dir);
-    let mut last_reply: Option<String> = None;
-    let mut aborted = false;
-    let mut last_usage: Option<Usage> = None;
-    let mut usage_anchor = ctx.last_usage_anchor;
-    let mut turn_usage = Usage::default();
-    let mut timing = TurnTiming::default();
+    let mut handled_skip_gen: u64 = tool_cancel.as_deref().map(|r| *r.borrow()).unwrap_or(0);
     let mut seen_tool_ids: HashSet<String> = HashSet::new();
-
+    let mut acc = TurnAcc::new(session_meta, cfg, ctx.last_usage_anchor);
     let gw_cfg = GatewayRequestConfig {
         base_url: cfg.base_url.clone(),
         api_key: cfg.api_key.clone(),
@@ -1139,462 +1724,91 @@ pub async fn run_agent_turn(user_text: &str, ctx: &mut TurnCtx<'_>) -> Result<Tu
         session_id: session_meta.id.clone(),
     };
 
-    let mut step = 0usize;
     loop {
-        step += 1;
-        if cfg.max_steps > 0 && step > cfg.max_steps {
+        acc.step += 1;
+        if cfg.max_steps > 0 && acc.step > cfg.max_steps {
             break;
         }
-        if let Some(rx) = cancel.as_deref() {
-            if *rx.borrow() {
-                aborted = true;
-                break;
-            }
+        if cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
+            acc.aborted = true;
+            break;
         }
         let folded =
-            trim_old_tool_outputs_with_meta(messages, cfg.context_window, tool_meta, usage_anchor);
+            trim_old_tool_outputs_with_meta(messages, cfg.context_window, tool_meta, acc.usage_anchor);
         if folded > 0 {
-            // Reset real-token anchor after folding so next check reflects the newly folded size.
-            usage_anchor = None;
+            // Reset the real-token anchor after folding so the next check reflects the newly folded size.
+            acc.usage_anchor = None;
         }
 
-        let gw_start = Instant::now();
-        let mut first_byte_ms: Option<u64> = None;
-        let mut reply = match call_gateway_with_reasoning(
+        let mut reply = match call_model_step(
             &gw_cfg,
             messages,
-            Some(&schemas),
-            |ev| match ev {
-                StreamDelta::Text(delta) => {
-                    if first_byte_ms.is_none() {
-                        first_byte_ms = Some(gw_start.elapsed().as_millis() as u64);
-                    }
-                    sink.on_text_delta(delta);
-                }
-                StreamDelta::Reasoning(delta) => {
-                    if first_byte_ms.is_none() {
-                        first_byte_ms = Some(gw_start.elapsed().as_millis() as u64);
-                    }
-                    sink.on_reasoning_delta(delta);
-                }
-            },
+            &schemas,
             cancel.as_deref_mut(),
-            3,
+            sink,
+            &mut acc,
         )
         .await
         {
-            Ok(r) => {
-                timing.gw_total_ms = timing
-                    .gw_total_ms
-                    .saturating_add(gw_start.elapsed().as_millis() as u64);
-                if timing.gw_first_byte_ms.is_none() {
-                    timing.gw_first_byte_ms = first_byte_ms;
-                }
-                if let Some(u) = &r.usage {
-                    turn_usage.add_assign(u);
-                    if u.prompt_tokens > 0 {
-                        usage_anchor = Some((u.prompt_tokens, messages.len()));
-                    }
-                    last_usage = Some(u.clone());
-                }
-                crate::trace::record_gateway(
-                    &session_meta.id,
-                    &cfg.model,
-                    step as u64,
-                    r.usage.as_ref(),
-                );
-                r
+            ModelStep::Reply(reply) => reply,
+            ModelStep::Aborted => {
+                acc.aborted = true;
+                break;
             }
-            Err(e) => {
-                if e.aborted {
-                    aborted = true;
-                    break;
-                }
+            ModelStep::Failed(msg) => {
                 let _ = undo_stack.commit_turn();
                 save_session(session_meta, messages, &sessions_dir(home_dir));
-                return Err(e.message);
+                return Err(msg);
             }
         };
 
-        if !reply.content.is_empty() {
-            sink.on_text_done();
-            last_reply = Some(reply.content.clone());
-        }
-
-        namespace_synthetic_tool_ids(&mut reply.tool_calls, step);
-
-        let reasoning_keep = if !reply.tool_calls.is_empty() {
-            reply.reasoning_content.clone()
-        } else {
-            None
-        };
-        messages.push(Message::assistant(
-            reply.content.clone(),
-            reply.tool_calls.clone(),
-            reasoning_keep,
-        ));
-
+        record_model_reply(&mut reply, messages, sink, &mut acc);
         if reply.tool_calls.is_empty() {
-            if !aborted && drain_steer_queue(steer_queue.as_ref(), messages, sink) > 0 {
+            if !acc.aborted && drain_steer_queue(steer_queue.as_ref(), messages, sink) > 0 {
                 continue;
             }
             break;
         }
 
-        let (fresh_calls, dup_calls) =
-            filter_duplicate_tool_calls(&reply.tool_calls, &mut seen_tool_ids);
-        let batches = build_tool_batches(&fresh_calls);
-        let tool_phase_start = Instant::now();
-        let mut responded_ids: HashSet<String> = HashSet::new();
-        for dup in &dup_calls {
-            let label = format_tool_label(dup);
-            sink.on_tool_result(&label, true, "[已跳过重复工具调用]");
-            responded_ids.insert(dup.id.clone());
-            messages.push(Message::tool(dup.id.clone(), "[Skipped duplicate tool call]"));
+        {
+            let mut step = ToolStep {
+                cfg,
+                cwd,
+                exe_dir,
+                shell_cwd: &mut *shell_cwd,
+                jobs,
+                platform,
+                messages: &mut *messages,
+                tool_meta: &mut *tool_meta,
+                undo_stack: &mut *undo_stack,
+                read_stamps: &mut *read_stamps,
+                approval: &mut *approval,
+                sink: &mut *sink,
+                cancel: cancel.as_deref_mut(),
+                tool_cancel: tool_cancel.as_deref_mut(),
+                steer_queue: steer_queue.as_ref(),
+                watchdog: &mut watchdog,
+                computer_session: &mut computer_session,
+                seen_tool_ids: &mut seen_tool_ids,
+                handled_skip_gen: &mut handled_skip_gen,
+                run_id: acc.run_id,
+                model: acc.model,
+                step: acc.step,
+                cwd_text: cwd.to_string_lossy().into_owned(),
+                responded_ids: HashSet::new(),
+                pending_notes: Vec::new(),
+                pending_images: Vec::new(),
+            };
+            step.run(&reply.tool_calls, &mut acc).await;
         }
-        let mut pending_watchdog_notes: Vec<String> = Vec::new();
-        let mut pending_images: Vec<ContentPart> = Vec::new();
-
-        for (is_parallel_batch, batch) in batches {
-            if let Some(rx) = cancel.as_deref() {
-                if *rx.borrow() {
-                    aborted = true;
-                    break;
-                }
-            }
-
-            // Can run in parallel if >1 read-only tools and none is `view_image` (which needs platform)
-            let can_fan_out = is_parallel_batch
-                && batch.len() > 1
-                && batch
-                    .iter()
-                    .all(|tc| ToolName::parse(&tc.function.name) != Some(ToolName::ViewImage));
-
-            if can_fan_out {
-                let names: Vec<String> = batch.iter().map(format_tool_label).collect();
-                sink.on_tool_start(&format!(
-                    "{} tools in parallel ({})",
-                    batch.len(),
-                    names.join(", ")
-                ));
-
-                // Preserve batch order without sorting and surface any task panic explicitly
-                // (never silently drop failed tasks and mislabel them as user-aborted).
-                const MAX_PARALLEL_READS: usize = 6;
-                const MAX_PARALLEL_SUBAGENTS: usize = 3;
-                let (batch_cancel_rx, bridge_handle) =
-                    spawn_tool_cancel_bridge(cancel.as_deref(), tool_cancel.as_deref(), handled_skip_gen);
-                let read_sem = Arc::new(Semaphore::new(MAX_PARALLEL_READS));
-                let subagent_sem = Arc::new(Semaphore::new(MAX_PARALLEL_SUBAGENTS));
-                let mut handles = Vec::with_capacity(batch.len());
-                for tc in batch.iter().cloned() {
-                    let cfg_c = cfg.clone();
-                    let cwd_c = cwd.to_path_buf();
-                    let exe_c = exe_dir.map(|p| p.to_path_buf());
-                    let cancel_c = Some(batch_cancel_rx.clone());
-                    let sem = if ToolName::parse(&tc.function.name) == Some(ToolName::Subagent) {
-                        Arc::clone(&subagent_sem)
-                    } else {
-                        Arc::clone(&read_sem)
-                    };
-                    handles.push(tokio::spawn(async move {
-                        let mut cancel_wait = cancel_c.clone();
-                        let permit = tokio::select! {
-                            res = sem.acquire_owned() => match res {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    return (
-                                        ToolResult::err("[Cancelled]"),
-                                        HashMap::new(),
-                                        Usage::default(),
-                                    );
-                                }
-                            },
-                            _ = async {
-                                if let Some(ref mut rx) = cancel_wait {
-                                    while !*rx.borrow() {
-                                        if rx.changed().await.is_err() {
-                                            std::future::pending::<()>().await;
-                                        }
-                                    }
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => {
-                                return (
-                                    ToolResult::err("[Cancelled]"),
-                                    HashMap::new(),
-                                    Usage::default(),
-                                );
-                            }
-                        };
-                        let _permit = permit;
-                        if cancel_c.as_ref().is_some_and(|r| *r.borrow()) {
-                            return (
-                                ToolResult::err("[Cancelled]"),
-                                HashMap::new(),
-                                Usage::default(),
-                            );
-                        }
-                        run_parallel_safe_one(tc, cfg_c, cwd_c, exe_c, cancel_c).await
-                    }));
-                }
-
-                let mut joined_items = Vec::with_capacity(batch.len());
-                for (tc, handle) in batch.iter().zip(handles) {
-                    let item = match handle.await {
-                        Ok(item) => item,
-                        Err(join_err) => (
-                            ToolResult::err(format!("[Parallel tool error] {}", join_err)),
-                            HashMap::new(),
-                            Usage::default(),
-                        ),
-                    };
-                    joined_items.push((tc, item));
-                }
-                if let Some(h) = bridge_handle {
-                    h.abort();
-                }
-                let turn_aborted_now = cancel.as_deref().is_some_and(|r| *r.borrow());
-                let tool_skipped_now = !turn_aborted_now
-                    && tool_cancel
-                        .as_deref()
-                        .is_some_and(|r| *r.borrow() > handled_skip_gen);
-                if tool_skipped_now {
-                    handled_skip_gen = handled_skip_gen.saturating_add(1);
-                }
-
-                for (tc, (mut res, stamps, sub_u)) in joined_items {
-                    turn_usage.add_assign(&sub_u);
-                    read_stamps.extend(stamps);
-                    let label = format!("{} [parallel]", format_tool_label(tc));
-                    if tool_skipped_now && !res.ok {
-                        res.text = USER_SKIPPED_TOOL_MSG.to_string();
-                        sink.on_tool_result(&label, false, "已跳过当前工具（Ctrl+X），继续对话");
-                    } else {
-                        let first_line = summarize_tool_output(&tc.function.name, &res);
-                        sink.on_tool_result(&label, res.ok, &first_line);
-                    }
-                    if !tool_skipped_now {
-                        if let Some(summary) = res.compact_summary.take() {
-                            tool_meta.insert(tc.id.clone(), summary);
-                        }
-                    }
-
-                    crate::trace::record_tool(&crate::trace::ToolTrace {
-                        run_id: &session_meta.id,
-                        model: &cfg.model,
-                        turn: step as u64,
-                        tool_name: &tc.function.name,
-                        args: &tc.function.arguments,
-                        cwd: &cwd.to_string_lossy(),
-                        ok: res.ok,
-                        output: &res.text,
-                    });
-                    responded_ids.insert(tc.id.clone());
-                    messages.push(Message::tool(tc.id.clone(), res.text));
-                    if let Some(img) = res.image_part {
-                        pending_images.push(img);
-                    }
-                    if !tool_skipped_now {
-                        if let Some(note) = watchdog.observe_tool_result(
-                            res.ok,
-                            &tc.function.name,
-                            &tc.function.arguments,
-                        ) {
-                            pending_watchdog_notes.push(note);
-                        }
-                    }
-                }
-            } else {
-                for tc in &batch {
-                    if let Some(rx) = cancel.as_deref() {
-                        if *rx.borrow() {
-                            aborted = true;
-                            break;
-                        }
-                    }
-                    let label = format_tool_label(tc);
-                    if let Err(deny_msg) = approval.check(
-                        &tc.function.name,
-                        &tc.function.arguments,
-                        cwd,
-                        shell_cwd,
-                        sink,
-                    ) {
-                        let tool_text = format!("User denied execution: {}", deny_msg);
-                        sink.on_tool_result(&label, false, &deny_msg);
-                        responded_ids.insert(tc.id.clone());
-                        messages.push(Message::tool(tc.id.clone(), tool_text));
-                        continue;
-                    }
-                    sink.on_tool_start(&label);
-
-                    let (mut tool_cancel_rx, bridge_handle) =
-                        spawn_tool_cancel_bridge(cancel.as_deref(), tool_cancel.as_deref(), handled_skip_gen);
-                    let mut tctx = ToolContext {
-                        cwd,
-                        shell_cwd,
-                        exe_dir,
-                        cfg,
-                        undo_stack,
-                        read_stamps,
-                        jobs,
-                        platform,
-                    };
-                    let mut res = if *tool_cancel_rx.borrow() {
-                        ToolResult::err("tool skipped before start")
-                    } else if tc.function.name == "subagent" {
-                        let args: Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
-                        let (r, sub_u) = crate::subagent::run_subagent_tool(
-                            &args,
-                            cfg,
-                            cwd,
-                            exe_dir,
-                            Some(tool_cancel_rx.clone()),
-                        )
-                        .await;
-                        turn_usage.add_assign(&sub_u);
-                        r
-                    } else if tc.function.name == "view_image" {
-                        let args: Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
-                        view_image_tool(&args, cwd, platform)
-                    } else if tc.function.name == "computer" {
-                        let args: Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
-                        run_computer_tool(
-                            &args,
-                            &mut tctx,
-                            &mut computer_session,
-                            Some(&mut tool_cancel_rx),
-                        )
-                        .await
-                    } else if tc.function.name == "ask_user" {
-                        run_ask_user_tool(&tc.function.arguments, sink)
-                    } else {
-                        execute_tool(
-                            &tc.function.name,
-                            &tc.function.arguments,
-                            &mut tctx,
-                            Some(&mut tool_cancel_rx),
-                        )
-                        .await
-                    };
-                    if let Some(h) = bridge_handle {
-                        h.abort();
-                    }
-                    if res.compact_summary.is_none() {
-                        if let Some(tool) = ToolName::parse(&tc.function.name) {
-                            let args_v: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or_else(|_| json!({}));
-                            res.compact_summary =
-                                crate::tools::auto_compact_summary(tool, &args_v, &res);
-                        }
-                    }
-
-                    let turn_aborted_now = cancel.as_deref().is_some_and(|r| *r.borrow());
-                    let tool_skipped_now = !turn_aborted_now
-                        && tool_cancel
-                            .as_deref()
-                            .is_some_and(|r| *r.borrow() > handled_skip_gen);
-                    if tool_skipped_now {
-                        handled_skip_gen = handled_skip_gen.saturating_add(1);
-                    }
-                    if tool_skipped_now {
-                        res.ok = false;
-                        res.text = USER_SKIPPED_TOOL_MSG.to_string();
-                        sink.on_tool_result(&label, false, "已跳过当前工具（Ctrl+X），继续对话");
-                    } else if let Some((exp, steps)) = &res.plan_update {
-                        sink.on_plan(exp.as_deref(), steps);
-                    } else {
-                        let first_line = summarize_tool_output(&tc.function.name, &res);
-                        sink.on_tool_result(&label, res.ok, &first_line);
-                        let many = res.diffs.len() > 1;
-                        for d in &res.diffs {
-                            let removed: Vec<String> =
-                                d.hunks.iter().flat_map(|h| h.removed.clone()).collect();
-                            let added: Vec<String> =
-                                d.hunks.iter().flat_map(|h| h.added.clone()).collect();
-                            sink.on_diff(&d.rel_path, &removed, &added, many);
-                        }
-                    }
-                    if !tool_skipped_now {
-                        if let Some(summary) = res.compact_summary.take() {
-                            tool_meta.insert(tc.id.clone(), summary);
-                        }
-                    }
-
-                    crate::trace::record_tool(&crate::trace::ToolTrace {
-                        run_id: &session_meta.id,
-                        model: &cfg.model,
-                        turn: step as u64,
-                        tool_name: &tc.function.name,
-                        args: &tc.function.arguments,
-                        cwd: &cwd.to_string_lossy(),
-                        ok: res.ok,
-                        output: &res.text,
-                    });
-                    responded_ids.insert(tc.id.clone());
-                    messages.push(Message::tool(tc.id.clone(), res.text));
-
-                    if let Some(img) = res.image_part {
-                        pending_images.push(img);
-                    }
-                    if !tool_skipped_now {
-                        if let Some(note) = watchdog.observe_tool_result(
-                            res.ok,
-                            &tc.function.name,
-                            &tc.function.arguments,
-                        ) {
-                            pending_watchdog_notes.push(note);
-                        }
-                    }
-                }
-            }
-        }
-
-        timing.tool_total_ms = timing
-            .tool_total_ms
-            .saturating_add(tool_phase_start.elapsed().as_millis() as u64);
-        ensure_tool_call_responses(messages, &reply.tool_calls, &mut responded_ids);
-
-        // Push watchdog notes, images & mid-turn steers strictly AFTER all tool responses
-        if let Some(step_note) = watchdog.observe_steps(step) {
-            pending_watchdog_notes.push(step_note);
-        }
-        for note in pending_watchdog_notes {
-            messages.push(Message::user(note));
-        }
-        if !pending_images.is_empty() {
-            let mut parts = vec![ContentPart::Text {
-                text: "[Image attachment]".to_string(),
-            }];
-            parts.extend(pending_images);
-            messages.push(Message::user_parts(parts));
-        }
-        if !aborted {
-            drain_steer_queue(steer_queue.as_ref(), messages, sink);
-        }
-
-        if aborted {
+        if acc.aborted {
             break;
         }
     }
 
     let touched_files = undo_stack.commit_turn();
     save_session(session_meta, messages, &sessions_dir(home_dir));
-
-    Ok(TurnOutcome {
-        last_reply,
-        touched_files,
-        aborted,
-        last_usage,
-        usage_anchor,
-        turn_usage,
-        timing,
-    })
+    Ok(acc.into_outcome(touched_files))
 }
 
 #[cfg(test)]
